@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>부스트냥 · 로컬 화면 갱신 시험</title>
+<style>
+body{max-width:840px;margin:6vh auto;font:16px/1.65 "맑은 고딕",sans-serif;color:#142e32;background:#f1f5f4;padding:0 20px}
+button{background:#006d60;color:white;font:inherit;border:none;border-radius:10px;padding:10px 24px}
+button:disabled{opacity:.55}main{height:40vh;overflow:hidden;background:white;padding:10px 24px;border-radius:16px}
+section{margin:1em 0;color:#006d60;font-weight:bold}div{padding:7px 0;border-bottom:1px solid #dbe6e4}
+</style>
+<h1>화면 갱신 간격 확인</h1>
+<p>60초 동안 이 탭을 앞에 두고 창 크기와 배율을 유지해 주세요. 탭을 숨기거나 조건이 바뀌면 해당 회차를 비교에서 제외합니다.</p>
+<button id="start">시험 시작</button>
+<section role="status" id="result">브라우저가 화면을 갱신할 기회 사이의 시간을 잽니다. 실제 프레임이나 입력 지연을 측정하지 않습니다.</section>
+<main id="list"></main>
+<script>
+const list=document.querySelector('main'), start=document.querySelector('button'), result=document.querySelector('section')
+const size=()=>[innerWidth,innerHeight,devicePixelRatio,screen.width,screen.height].join('/')
+const rows=Array.from({length:160},(_,i)=>{
+ const row=document.createElement('div')
+ row.textContent='로컬 항목 '+(i+1)
+ list.append(row)
+ return row
+})
+let invalid=''
+document.addEventListener('visibilitychange',()=>{if(document.hidden) invalid='탭 숨김'})
+window.addEventListener('resize',()=>{invalid='창 조건 변경'})
+start.onclick=()=>{
+ start.disabled=true
+ const initial=size(), stamp=new Date().toISOString(), t0=performance.now(), samples=[]
+ let last=t0, sec=0
+ invalid=document.hidden?'탭 숨김':''
+ function frame(t){
+  if(t<=last){requestAnimationFrame(frame);return}
+  const elapsed=t-t0
+  samples.push(t-last)
+  last=t
+  if(initial!==size())invalid='창 조건 변경'
+  if(invalid || elapsed>=60000){
+   samples.sort((a,b)=>a-b)
+   const quantile=q=>samples[Math.ceil(samples.length*q)-1].toFixed(1)
+   result.textContent=invalid?'비교 제외 · '+invalid:stamp+' 시작 · '+samples.length+'개 · 중앙값 '+quantile(.5)+' ms · 95백분위 '+quantile(.95)+' ms · 50 ms 초과 '+samples.filter(x=>x>50).length+'회'
+   start.disabled=false
+   return
+  }
+  list.scrollTop=(list.scrollHeight-list.clientHeight)*(1-Math.cos(elapsed*Math.PI/5000))/2
+  const i=Math.floor(elapsed/50)%rows.length
+  rows[i].textContent='로컬 항목 '+(i+1)+' · '+Math.floor(elapsed/50)+'번째 갱신'
+  if(sec!==Math.ceil((60000-elapsed)/1000)){
+   sec=Math.ceil((60000-elapsed)/1000)
+   result.textContent=sec+'초 남음'
+  }
+  requestAnimationFrame(frame)
+ }
+ requestAnimationFrame(frame)
+}
+</script>
+</html>

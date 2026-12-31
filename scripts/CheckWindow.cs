@@ -1,0 +1,190 @@
+// .NET Framework 4.x 시험 도구. 자신이 실행한 한 창만 조작하고 캡처한다.
+using System;
+using System.IO;
+using System.Drawing;
+using System.Diagnostics;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Linq;
+using System.Collections.Generic;
+using System.Globalization;
+
+class CheckWindow {
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool PostMessage(IntPtr w,uint msg,IntPtr wp,IntPtr lp);
+ [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr w,int id);
+ [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr w);
+ [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr w);
+ [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr w,out Rectangle rect);
+ [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr w,IntPtr dc,uint flags);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr w,int msg,IntPtr wp,IntPtr lp);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int SendMessage(IntPtr w,int msg,int wp,StringBuilder sb);
+ [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+ [DllImport("user32.dll")] static extern int GetDpiForWindow(IntPtr w);
+ [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr p,out Io data);
+ [StructLayout(LayoutKind.Sequential)] struct Io {public ulong reads,writes,other,readBytes,writeBytes,otherBytes;}
+ [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr buf,ref int len,bool sort,int family,int type,int reserved);
+ [DllImport("iphlpapi.dll")] static extern uint GetExtendedUdpTable(IntPtr buf,ref int len,bool sort,int family,int type,int reserved);
+ static Process p;
+ static IntPtr w;
+ static string output;
+ static StreamWriter log;
+ static void Note(string s){Console.WriteLine(s);log.WriteLine(s);log.Flush();}
+ static int Endpoints(){
+ int count=0;
+ foreach(int family in new[]{2,23})foreach(bool tcp in new[]{true,false}){
+ int n=0;
+ if(tcp)GetExtendedTcpTable(IntPtr.Zero,ref n,false,family,5,0);
+ else GetExtendedUdpTable(IntPtr.Zero,ref n,false,family,1,0);
+ if(n<4)return -1;
+ IntPtr buf=Marshal.AllocHGlobal(n);
+ try{
+ uint status=tcp?GetExtendedTcpTable(buf,ref n,false,family,5,0):GetExtendedUdpTable(buf,ref n,false,family,1,0);
+ if(status!=0)return -1;
+ int size=tcp?(family==2?24:56):(family==2?12:28);
+ int rows=Marshal.ReadInt32(buf);
+ if(rows<0 || rows>(n-4)/size)return -1;
+ for(int j=0;j<rows;j++) if(Marshal.ReadInt32(buf,4+(j+1)*size-4)==p.Id)count++;
+ }finally{Marshal.FreeHGlobal(buf);}
+ }
+ return count;
+ }
+ static void Snap(string name){
+ Thread.Sleep(200);
+ Rectangle r;GetClientRect(w,out r);
+ using(var bmp=new Bitmap(r.Width,r.Height))
+ using(var g=Graphics.FromImage(bmp)){
+ var dc=g.GetHdc();
+ var ok=PrintWindow(w,dc,3);
+ g.ReleaseHdc(dc);
+ if(!ok)throw new Exception("창 캡처 실패");
+ bmp.Save(Path.Combine(output,name+".png"),ImageFormat.Png);
+ }
+ }
+ static void WaitFor(int id,int limit){
+ var sw=Stopwatch.StartNew();
+ while(!IsWindowVisible(GetDlgItem(w,id))||!IsWindowEnabled(GetDlgItem(w,id))){
+ if(sw.ElapsedMilliseconds>limit || p.HasExited)throw new Exception("버튼 대기 실패 "+id);
+ Thread.Sleep(10);
+ }
+ }
+ static void Click(int id){
+ WaitFor(id,5000);
+ SendMessage(GetDlgItem(w,id),0xF5,IntPtr.Zero,IntPtr.Zero);
+ }
+ static string Text(){
+ var sb=new StringBuilder(4000000);
+ int len=SendMessage(GetDlgItem(w,109),13,sb.Capacity,sb);
+ if(len==0)throw new Exception("텍스트 없음");
+ return sb.ToString();
+ }
+ static PerformanceCounter Counter(string cat,string key,string instance){
+ return new PerformanceCounter(cat,key,instance,true);
+ }
+ static PerformanceCounter privateWs;
+ static void Start(string exe){
+ var si=new ProcessStartInfo(exe){UseShellExecute=false};
+ var sw=Stopwatch.StartNew();
+ p=Process.Start(si);
+ if(!p.WaitForInputIdle(5000))throw new Exception("창 응답 지연");
+ do{p.Refresh();w=p.MainWindowHandle;if(sw.ElapsedMilliseconds>6000)throw new Exception("창 없음");}while(w==IntPtr.Zero);
+ WaitFor(101,2000);
+ Note("첫 버튼 준비 ms "+sw.Elapsed.TotalMilliseconds.ToString("F1")+"  DPI "+GetDpiForWindow(w));
+ if(Counter("Process","ID Process",p.ProcessName).RawValue!=p.Id)throw new Exception("프로세스 인스턴스 불일치");
+ privateWs=Counter("Process","Working Set - Private",p.ProcessName);
+ }
+ static void Close(){
+ if(p!=null && !p.HasExited){p.CloseMainWindow();if(!p.WaitForExit(6000))throw new Exception("정상 종료 실패");Note("종료 코드 "+p.ExitCode);}
+ }
+ static void Measure(string phase,int samples,Action<int> tick){
+ var mem=new List<double>();var ws=new List<double>();var priv=new List<double>();var endpoints=new List<int>();
+ Io a,b;
+ if(!GetProcessIoCounters(p.Handle,out a))throw new Exception("입출력 조회 실패");
+ p.Refresh();
+ var cpu=p.TotalProcessorTime;
+ var sw=Stopwatch.StartNew();
+ for(int i=1;i<=samples;i++){
+ Thread.Sleep(Math.Max(0,i*1000-(int)sw.ElapsedMilliseconds));
+ tick(i);
+ p.Refresh();
+ mem.Add(p.PrivateMemorySize64/1048576.0);ws.Add(p.WorkingSet64/1048576.0);priv.Add(privateWs.NextValue()/1048576.0);
+ endpoints.Add(Endpoints());
+ }
+ p.Refresh();
+ double ratio=(p.TotalProcessorTime-cpu).TotalSeconds/sw.Elapsed.TotalSeconds/Environment.ProcessorCount*100;
+ if(!GetProcessIoCounters(p.Handle,out b))throw new Exception("입출력 조회 실패");
+ Note(String.Format("{0} {1:F3}초 {2}개  CPU {3:F4}%  전용 바이트 {4:F2} MiB  상주 {5:F2} MiB  전용 상주 {6:F2} MiB (최대 {7:F2})  읽기/쓰기 {8}/{9} B  TCP/UDP 소켓 {10}~{11}",phase,sw.Elapsed.TotalSeconds,samples,ratio,mem.Average(),ws.Average(),priv.Average(),priv.Max(),b.readBytes-a.readBytes,b.writeBytes-a.writeBytes,endpoints.Min(),endpoints.Max()));
+ }
+ static void Full(bool marks){
+ Snap("home");Thread.Sleep(2000);
+ Measure("유휴",8,i=>{});
+ var nics=new PerformanceCounterCategory("Network Interface").GetInstanceNames();
+ var refs=new List<PerformanceCounter>{
+ Counter("Processor","% Processor Time","_Total"),Counter("Memory","Available MBytes",""),Counter("Memory","Committed Bytes",""),Counter("Memory","Commit Limit",""),Counter("PhysicalDisk","Avg. Disk sec/Transfer","_Total"),Counter("PhysicalDisk","Disk Transfers/sec","_Total"),Counter("Memory","Pages Input/sec",""),Counter("Memory","Pages Output/sec","")};
+ if(nics.Length==1){refs.Add(Counter("Network Interface","Bytes Received/sec",nics[0]));refs.Add(Counter("Network Interface","Bytes Sent/sec",nics[0]));}
+ foreach(var c in refs)c.NextValue();
+ Thread.Sleep(1000);
+ Click(101);WaitFor(108,10000);
+ using(var file=new StreamWriter(Path.Combine(output,"counter.csv"),false,Encoding.UTF8)){
+ file.WriteLine("UTC,초,CPU,가용MiB,커밋B,한도B,지연초,초당IO,페이지입력,페이지출력"+(nics.Length==1?",수신Bps,송신Bps":""));
+ foreach(var c in refs)c.NextValue();
+ Measure("측정",60,i=>{
+ var time=DateTime.UtcNow.ToString("o");
+ var values=refs.Select(c=>c.NextValue().ToString("R")).ToArray();
+ file.WriteLine(time+","+i+","+String.Join(",",values));file.Flush();
+ if(marks && (i==2||i==4||i==32||i==59))Click(108);
+ if(i==12)Snap("measuring");
+ });
+ }
+ WaitFor(103,10000);Snap("result");
+ Click(103);Snap("why");File.WriteAllText(Path.Combine(output,"why.txt"),Text());
+ Click(106);Click(104);
+ var raw=Text();
+ // 로컬 기록의 앱 이름은 시험 산출물에 남기지 않는다.
+ var safe=raw.Replace("\r","").Split('\n').Where(x=>!x.StartsWith("   ")).ToArray();
+ File.WriteAllLines(Path.Combine(output,"timeline.txt"),safe);
+ Click(106);Click(105);Snap("share");
+ var summary=Text();Note(summary);
+ if(summary.Contains(".exe") || summary.Contains(Environment.UserName) || summary.Contains(Environment.MachineName) || summary.Contains(@":\"))throw new Exception("공유 요약 개인 정보 검토 필요");
+ File.WriteAllText(Path.Combine(output,"share.txt"),summary);
+ if(marks){
+ var folder=Path.GetDirectoryName(p.MainModule.FileName);
+ var before=Directory.GetFiles(folder,"Boost-summary-*.txt");
+ Click(107);Thread.Sleep(800);
+ var saved=Directory.GetFiles(folder,"Boost-summary-*.txt").Except(before).Single();
+ if(File.ReadAllText(saved)!=summary)throw new Exception("미리보기와 저장 내용 불일치");
+ Note("공유 요약 저장 대조 성공");
+ }
+ Click(106);Click(101);WaitFor(108,5000);Click(102);WaitFor(101,5000);Note("다시 측정과 중단 확인");
+ }
+ static int Main(string[] args){
+ SetProcessDpiAwarenessContext(new IntPtr(-4));
+ Thread.CurrentThread.CurrentCulture=CultureInfo.InvariantCulture;
+ output=Path.GetFullPath(args[0]);
+ Directory.CreateDirectory(output);
+ var exe=Path.GetFullPath(args[1]);
+ using(log=new StreamWriter(Path.Combine(output,"run.txt"),false,Encoding.UTF8)){
+ try{
+ Note(DateTime.UtcNow.ToString("o")+"  논리 CPU "+Environment.ProcessorCount);
+ Start(exe);
+ if(args[2]=="keys"){
+ PostMessage(GetDlgItem(w,101),256,(IntPtr)13,IntPtr.Zero);
+ WaitFor(108,6000);Thread.Sleep(150);
+ PostMessage(GetDlgItem(w,108),256,(IntPtr)13,IntPtr.Zero);
+ Thread.Sleep(200);p.Refresh();
+ if(!p.MainWindowTitle.Contains("표시 1회"))throw new Exception("키보드 표시 실패");
+ PostMessage(GetDlgItem(w,108),256,(IntPtr)9,IntPtr.Zero);
+ PostMessage(GetDlgItem(w,108),256,(IntPtr)27,IntPtr.Zero);
+ WaitFor(101,6000);Note("Enter 시작·표시와 Esc 중단 확인");
+ }else if(args[2]=="quick"){
+ Snap("home");Click(101);WaitFor(108,10000);Click(108);Snap("measuring");Click(102);WaitFor(101,5000);Snap("cancel");Click(101);WaitFor(108,10000);
+ }else if(args[2]=="starts"){
+ for(int i=0;i<4;i++){Close();Start(exe);}
+ }else Full(args[2]=="marks");
+ return 0;
+ }catch(Exception e){Note(e.ToString());return 1;}
+ finally{Close();}
+ }
+ }
+}

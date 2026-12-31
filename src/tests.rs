@@ -1,0 +1,255 @@
+use crate::{
+    diagnose::{analyze, windows},
+    model::*,
+    report::Report,
+};
+use std::collections::BTreeMap;
+
+fn fixture() -> Run {
+    let frames = (1..=60)
+        .map(|slot| Frame {
+            slot,
+            at: slot as f64,
+            dt: 1.,
+            cost: 0.,
+            gap: None,
+            cpu: Ok(Cpu {
+                total: 12.,
+                cores: vec![20., 4.],
+            }),
+            mem: Ok(Memory {
+                total: 16000.,
+                avail: 1200.,
+                commit: 13000.,
+                limit: 18000.,
+            }),
+            pages_in: Ok(0.),
+            pages_out: Ok(0.),
+            disks: Ok(BTreeMap::from([(
+                1,
+                Disk {
+                    read: Ok(Io {
+                        count: 5,
+                        millis: 5.,
+                    }),
+                    write: Ok(Io {
+                        count: 0,
+                        millis: 0.,
+                    }),
+                    queue: Ok(0.1),
+                    read_bps: Ok(80.),
+                    write_bps: Ok(0.),
+                },
+            )])),
+            links: Ok(BTreeMap::from([(
+                1,
+                Link {
+                    physical: true,
+                    up: true,
+                    speed: 1000000000,
+                    stats: Ok(Traffic {
+                        incoming: 100.,
+                        outgoing: 32.,
+                        errors: 0,
+                        drops: 0,
+                    }),
+                },
+            )])),
+            apps: Ok(Apps {
+                valid: 1,
+                denied: 1,
+                failed: 0,
+                top: vec![App {
+                    name: r"C:\Private\민감표식.exe".into(),
+                    cpu: 2.,
+                    memory: None,
+                }],
+            }),
+        })
+        .collect();
+    Run {
+        frames,
+        marks: vec![15., 41.],
+        elapsed: 60.,
+        logical: 2,
+        ..Default::default()
+    }
+}
+fn overload(r: &mut Run) {
+    for f in &mut r.frames {
+        if (6..=20).contains(&f.slot) || (32..=46).contains(&f.slot) {
+            f.cpu.as_mut().unwrap().cores[0] = 99.;
+            let d = f.disks.as_mut().unwrap().get_mut(&1).unwrap();
+            d.queue = Ok(1.2);
+            d.read = Ok(Io {
+                count: 10,
+                millis: 400.,
+            });
+        }
+    }
+}
+#[test]
+fn no_marks() {
+    let mut r = fixture();
+    overload(&mut r);
+    r.marks.clear();
+    assert!(analyze(&r).observations[0].contains("표시한 순간이 없어"));
+}
+#[test]
+fn early_late_and_overlapping() {
+    assert_eq!(windows(&[0.1, 2.5, 4.5, 59.9]), vec![(0, 10), (49, 60)]);
+    let mut r = fixture();
+    overload(&mut r);
+    r.marks = vec![15., 15.1, 15.2];
+    let v = analyze(&r);
+    assert!(v.observations[0].contains("관찰 1회"));
+    assert!(!v.observations.join("").contains("후보"));
+}
+#[test]
+fn competing_causes() {
+    let mut r = fixture();
+    overload(&mut r);
+    let v = analyze(&r);
+    assert_eq!(v.observations.len(), 2);
+    assert!(v.observations[0].contains("후보 2회"));
+    assert!(v.observations[1].contains("디스크"));
+    assert!(v.evidence.contains("전체 CPU"));
+    assert!(v.evidence.contains("배제하지 못합니다"));
+}
+#[test]
+fn gap_never_interpolated() {
+    let mut r = fixture();
+    overload(&mut r);
+    r.frames.remove(14);
+    let v = analyze(&r);
+    assert!(v.title.contains("확인할 수 없어요"));
+    assert!(!v.observations.join("").contains("후보"));
+}
+#[test]
+fn counter_failure_excludes_signal() {
+    let mut r = fixture();
+    overload(&mut r);
+    for f in &mut r.frames {
+        f.disks = Err(error(5));
+    }
+    let report = Report::new(r);
+    assert_eq!(report.stats[2].0, "확인 불가");
+    assert!(!report.verdict.observations.join("").contains("디스크"));
+    assert!(report.timeline.contains("접근 거부"));
+}
+#[test]
+fn high_ram_without_paging() {
+    let mut r = fixture();
+    for f in &mut r.frames {
+        f.mem.as_mut().unwrap().avail = 320.;
+    }
+    let v = analyze(&r);
+    assert_eq!(v.title, "지금은 바꿀 설정이 없습니다");
+    assert!(!v.next.contains("정리"));
+}
+#[test]
+fn one_spike_is_not_persistent() {
+    let mut r = fixture();
+    r.frames[13].cpu.as_mut().unwrap().total = 100.;
+    assert_eq!(analyze(&r).title, "지금은 바꿀 설정이 없습니다");
+}
+#[test]
+fn idle_disk_excluded() {
+    let mut r = fixture();
+    for f in &mut r.frames {
+        f.disks.as_mut().unwrap().get_mut(&1).unwrap().read = Ok(Io {
+            count: 0,
+            millis: 0.,
+        });
+    }
+    assert_eq!(Report::new(r).stats[2].0, "요청 없음");
+}
+#[test]
+fn weighted_disk_latency() {
+    let mut r = fixture();
+    r.frames[0]
+        .disks
+        .as_mut()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .read = Ok(Io {
+        count: 295,
+        millis: 885.,
+    });
+    assert_eq!(Report::new(r).stats[2].0, "2.00 ms");
+}
+#[test]
+fn insufficient_baseline() {
+    let mut r = fixture();
+    r.marks = vec![10., 25., 40., 55.];
+    assert!(analyze(&r).title.contains("부족"));
+}
+#[test]
+fn different_work() {
+    let mut r = fixture();
+    overload(&mut r);
+    for f in &mut r.frames {
+        if f.cpu.as_ref().unwrap().cores[0] > 90. {
+            f.apps.as_mut().unwrap().top[0].cpu = 10.;
+        }
+    }
+    assert!(analyze(&r).title.contains("조건"));
+}
+#[test]
+fn summary_allowlist() {
+    let r = Report::new(fixture());
+    assert!(r.timeline.contains("민감표식"));
+    for s in ["민감표식", "Private", ".exe", ":\\", "접근 거부"] {
+        assert!(!r.shared.contains(s))
+    }
+}
+#[test]
+fn maximum_three_and_no_duplicate_cpu() {
+    let mut r = fixture();
+    overload(&mut r);
+    for f in &mut r.frames {
+        let c = f.cpu.as_mut().unwrap();
+        if c.cores[0] > 90. {
+            c.total = 99.;
+            c.cores[1] = 99.;
+            f.pages_out = Ok(125.);
+            f.mem.as_mut().unwrap().commit = 17000.;
+            f.mem.as_mut().unwrap().avail = 1200. - f64::from(f.slot);
+            f.links
+                .as_mut()
+                .unwrap()
+                .get_mut(&1)
+                .unwrap()
+                .stats
+                .as_mut()
+                .unwrap()
+                .errors = 1;
+        }
+    }
+    let v = analyze(&r);
+    assert_eq!(v.observations.len(), 3);
+    assert_eq!(
+        v.observations.iter().filter(|s| s.contains("CPU")).count(),
+        1
+    );
+}
+#[test]
+fn link_errors_are_separate() {
+    let mut r = fixture();
+    for f in &mut r.frames {
+        if f.slot == 14 || f.slot == 15 || f.slot == 40 || f.slot == 41 {
+            f.links
+                .as_mut()
+                .unwrap()
+                .get_mut(&1)
+                .unwrap()
+                .stats
+                .as_mut()
+                .unwrap()
+                .drops = 2;
+        }
+    }
+    assert!(analyze(&r).title.contains("오류·드롭"));
+}
+mod replay;
