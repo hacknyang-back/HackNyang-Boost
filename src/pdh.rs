@@ -259,6 +259,16 @@ fn family(name: &str) -> Option<usize> {
     }
 }
 impl Raw {
+    pub fn changed(&self, other: &Self) -> bool {
+        self.disks
+            .iter()
+            .zip(&other.disks)
+            .any(|(a, b)| match (a, b) {
+                (Ok(a), Ok(b)) => a.keys().ne(b.keys()),
+                (Err(_), Err(_)) => false,
+                _ => true,
+            })
+    }
     fn group(&self) -> Option<BTreeMap<(u64, u64), (usize, u64)>> {
         let [pid, created, busy] = &self.processes;
         let mut map = BTreeMap::new();
@@ -320,6 +330,17 @@ mod tests {
             queue: Ok(1),
             processes: [values([1, 2]), values([5, 7]), values([time, 2 * time])],
         }
+    }
+    #[test]
+    fn disk_replaced() {
+        let mut a = fixture(1);
+        a.disks[0] = Ok(Values::from([("0 C:".into(), Ok((100, 1)))]));
+        let mut b = fixture(2);
+        assert!(a.changed(&b));
+        b.disks[0] = Ok(Values::from([("0 C:".into(), Ok((101, 1)))]));
+        assert!(!a.changed(&b));
+        b.disks[0] = Ok(Values::from([("1 E:".into(), Ok((101, 1)))]));
+        assert!(a.changed(&b));
     }
     #[test]
     fn two_browser_processes_without_vm() {

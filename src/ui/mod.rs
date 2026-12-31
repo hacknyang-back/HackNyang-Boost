@@ -110,6 +110,7 @@ struct State {
     report: Option<Report>,
     notice: String,
     font: HFONT,
+    save_started: Option<Instant>,
     saving: Option<Receiver<std::io::Result<String>>>,
 }
 thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
@@ -237,7 +238,7 @@ impl State {
                         },
                     );
                     place(w, BACK, 30, 482, 156, 47);
-                    EnableWindow(child(w, BACK), i32::from(self.query.is_none()));
+                    EnableWindow(child(w, BACK), 1);
                     if page == Page::Host && self.query.is_none() && !self.guide.is_empty() {
                         place(w, GUIDE, 435, 482, 287, 47);
                     }
@@ -338,11 +339,16 @@ impl State {
                 self.comparison = self.history.display();
                 self.show(w, Page::Compare);
             }
-            (Page::Home | Page::Why, HOST) if self.query.is_none() => {
+            (Page::Home | Page::Why, HOST) => {
+                if self.query.is_some() {
+                    self.show(w, Page::Host);
+                    return;
+                }
+                self.guide.clear();
                 self.host = "Windows와 연결된 장치를 확인하고 있습니다. 잠시 기다려 주세요.".into();
                 let (tx, rx) = mpsc::sync_channel(1);
                 self.query = Some(rx);
-                std::thread::spawn(move || {
+                let _ = std::thread::Builder::new().spawn(move || {
                     let _ = tx.send(crate::host::read());
                 });
                 self.show(w, Page::Host);
@@ -350,7 +356,7 @@ impl State {
                     SetTimer(w, 3, 150, None);
                 }
             }
-            (Page::Host, BACK | 2) if self.query.is_none() => {
+            (Page::Host, BACK | 2) => {
                 self.show(
                     w,
                     if self.report.is_some() {
@@ -417,7 +423,8 @@ impl State {
                 let summary = self.report.as_ref().unwrap().shared.clone();
                 let (tx, rx) = mpsc::sync_channel(1);
                 self.saving = Some(rx);
-                std::thread::spawn(move || {
+                self.save_started = Some(Instant::now());
+                let _ = std::thread::Builder::new().spawn(move || {
                     let _ = tx.send(report::save(&summary));
                 });
                 self.notice = "결과 파일 한 개를 저장하고 있어요.".into();
@@ -481,11 +488,24 @@ impl State {
         if id == 2 {
             let Some(rx) = &self.saving else { return };
             self.notice = match rx.try_recv() {
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => {
+                    if self
+                        .save_started
+                        .is_some_and(|t| t.elapsed().as_secs() >= 10)
+                    {
+                        self.save_started = None;
+                        self.notice =
+                            "저장 지연 · 완료 여부 미확인. 닫으면 파일이 불완전할 수 있어요."
+                                .into();
+                        redraw(w);
+                    }
+                    return;
+                }
                 Ok(Ok(name)) => format!("실행 파일 옆에 저장했어요.   {name}"),
                 _ => "저장하지 못했습니다. 폴더 쓰기 권한과 여유 공간을 확인하세요.".into(),
             };
             self.saving = None;
+            self.save_started = None;
             unsafe {
                 KillTimer(w, 2);
             }
@@ -510,6 +530,11 @@ impl State {
             let remaining = SECONDS.saturating_sub(t.elapsed().as_secs() as u32);
             if self.remaining != remaining {
                 self.remaining = remaining;
+                if remaining == 0 {
+                    unsafe {
+                        EnableWindow(child(w, MARK), 0);
+                    }
+                }
                 self.update(w);
             }
         }
@@ -522,12 +547,12 @@ impl State {
         }
         self.job = None;
         if !self.stopping
-            && let Ok(mut run) = result
+            && let Ok((mut run, environment)) = result
         {
             run.marks = std::mem::take(&mut self.marks);
             run.ui_delay = self.delay;
             self.history.record(&run);
-            self.report = Some(Report::new(run));
+            self.report = Some(Report::with_environment(run, environment));
             self.show(w, Page::Result);
         } else {
             self.notice = if self.stopping {
@@ -637,8 +662,10 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     unsafe {
         match msg {
             WM_ERASEBKGND => 1,
-            WM_DEVICECHANGE if wp == 7 => {
-                // DBT_DEVNODES_CHANGED
+            WM_DEVICECHANGE | WM_POWERBROADCAST
+                if (msg == WM_DEVICECHANGE && matches!(wp, 7 | 0x8000 | 0x8004))
+                    || (msg == WM_POWERBROADCAST && matches!(wp, 4 | 7 | 18)) =>
+            {
                 STATE.with(|s| {
                     if let Ok(a) = s.try_borrow()
                         && let Some(j) = &a.job
@@ -646,7 +673,7 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         j.device_changed();
                     }
                 });
-                0
+                isize::from(msg == WM_POWERBROADCAST)
             }
             WM_PAINT => {
                 paint::window(w);
@@ -680,7 +707,7 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 0
             }
             WM_CLOSE => {
-                let close = STATE.with(|s| s.try_borrow().is_ok_and(|a| a.saving.is_none()));
+                let close = STATE.with(|s| s.try_borrow().is_ok_and(|a| a.save_started.is_none()));
                 if close {
                     DestroyWindow(w);
                 }

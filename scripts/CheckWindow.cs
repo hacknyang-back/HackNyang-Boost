@@ -106,6 +106,25 @@ class CheckWindow {
  bmp.Save(Path.Combine(output,name+".png"),ImageFormat.Png);
  }
  }
+ [DllImport("user32.dll")] static extern uint GetGuiResources(IntPtr process,uint flags);
+ static bool Ready(int id){return IsWindowVisible(GetDlgItem(w,id))&&IsWindowEnabled(GetDlgItem(w,id));}
+ static void Stress(){
+ using(var file=new StreamWriter(Path.Combine(output,"cycles.csv"),false,Encoding.UTF8)){
+ file.WriteLine("cycle,commit,ws,privateWs,handles,gdi,user,threads");
+ for(int n=0;n<=100;n++){
+ if(n>0){
+ for(int k=0;k<2;k++){Click(101);WaitFor(108,10000);Click(102);WaitFor(101,10000);}
+ Click(110);WaitFor(112,60000);
+ if(!Text().Contains("조회 완료"))throw new Exception("상세 실패");
+ Click(106);WaitFor(101,5000);
+ }
+ Thread.Sleep(150);p.Refresh();
+ var line=String.Format("{0},{1:F3},{2:F3},{3:F3},{4},{5},{6},{7}",n,p.PrivateMemorySize64/1048576.0,p.WorkingSet64/1048576.0,privateWs.NextValue()/1048576.0,p.HandleCount,GetGuiResources(p.Handle,0),GetGuiResources(p.Handle,1),p.Threads.Count);
+ file.WriteLine(line);file.Flush();
+ if(n<=2||n%10==0)Note(line);
+ }
+ }
+ }
  static void WaitFor(int id,int limit){
  var sw=Stopwatch.StartNew();
  while(!IsWindowVisible(GetDlgItem(w,id))||!IsWindowEnabled(GetDlgItem(w,id))){
@@ -139,7 +158,7 @@ class CheckWindow {
  privateWs=Counter("Process","Working Set - Private",p.ProcessName);
  }
  static void Close(){
- if(p!=null && !p.HasExited){p.CloseMainWindow();if(!p.WaitForExit(6000))throw new Exception("정상 종료 실패");Note("종료 코드 "+p.ExitCode);}
+ if(p!=null && !p.HasExited){p.CloseMainWindow();if(!p.WaitForExit(6000))throw new Exception("정상 종료 실패");Note("종료 코드 "+p.ExitCode);if(p.ExitCode!=0)throw new Exception("정상 종료 코드 아님");}
  }
  static void Measure(string phase,int samples,Action<int> tick){
  var mem=new List<double>();var ws=new List<double>();var priv=new List<double>();var endpoints=new List<int>();
@@ -214,7 +233,24 @@ class CheckWindow {
  try{
  Note(DateTime.UtcNow.ToString("o")+"  논리 CPU "+Environment.ProcessorCount);
  Start(exe);
- if(args[2]=="locked"){
+ if(args[2]=="cycles"){
+ Stress();
+ }else if(args[2]=="earlyback"){
+ Click(110);Click(106);WaitFor(101,3000);Click(110);WaitFor(112,60000);
+ if(!Text().Contains("조회 완료"))throw new Exception("상세 재진입 실패");
+ Click(106);Click(101);WaitFor(108,10000);ShowWindow(w,6);
+ Thread.Sleep(500);ShowWindow(w,9);WaitFor(108,3000);
+ Note("조회 중 돌아가기, 상세 재진입과 측정 중 최소화·복원 확인");
+ }else if(args[2]=="signals"){
+ Click(101);WaitFor(108,10000);Thread.Sleep(1900);
+ ShowWindow(w,6);
+ if(SendMessage(w,0x218,(IntPtr)18,IntPtr.Zero)==IntPtr.Zero)throw new Exception("모의 전원 알림 거부");
+ Thread.Sleep(3000);SendMessage(w,0x219,(IntPtr)7,IntPtr.Zero);
+ Thread.Sleep(3000);ShowWindow(w,9);
+ WaitFor(103,70000);Click(105);
+ Note(Text());if(Text().Split(new[]{"| 측정 공백"},StringSplitOptions.None).Length<3||!Text().Contains("중간에 끊겼어요"))throw new Exception("공백 누락");
+ Note("최소화·복원, 모의 절전 복귀와 장치 변경 알림 구간 제외 확인");
+ }else if(args[2]=="locked"){
  Click(113);Snap("locked");
  if(IsWindowEnabled(GetDlgItem(w,114))||IsWindowEnabled(GetDlgItem(w,115))||!Text().Contains("잠겨"))throw new Exception("배포 잠금 실패");
  Note("실제 적용 및 복구 잠금 확인");
@@ -234,7 +270,7 @@ class CheckWindow {
  Click(110);
  var sw=Stopwatch.StartNew();
  long peak=0, tree=0;
- while(!IsWindowEnabled(GetDlgItem(w,106))||!IsWindowVisible(GetDlgItem(w,106))){
+ while(!Ready(112)){
  if(sw.Elapsed.TotalSeconds>50)throw new Exception("상세 조회 시간 초과");
  p.Refresh();peak=Math.Max(peak,p.WorkingSet64);tree=Math.Max(tree,TreeMemory());Thread.Sleep(100);
  }

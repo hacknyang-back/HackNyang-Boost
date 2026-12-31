@@ -37,16 +37,25 @@ fn run(cmd: &mut Command) -> Option<String> {
         .spawn()
         .ok()?;
     let mut pipe = child.stdout.take()?.take(1048577);
-    let reader = std::thread::spawn(move || {
-        let mut bytes = vec![];
-        pipe.read_to_end(&mut bytes).ok()?;
-        (bytes.len() <= 1048576).then_some(bytes)
-    });
+    let reader = std::thread::Builder::new()
+        .spawn(move || {
+            let mut bytes = vec![];
+            pipe.read_to_end(&mut bytes).ok()?;
+            (bytes.len() <= 1048576).then_some(bytes)
+        })
+        .ok()?;
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().ok()? {
             if !status.success() {
                 return None;
+            }
+            // 자손이 출력 파이프를 물고 있어도 화면 갱신을 무한히 기다리지 않는다.
+            while !reader.is_finished() {
+                if start.elapsed() >= Duration::from_secs(8) {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
             return String::from_utf8(reader.join().ok()??).ok();
         }
@@ -93,6 +102,99 @@ fn power() -> String {
     });
     s
 }
+#[derive(Default, Debug)]
+pub struct Environment {
+    version: Option<String>,
+    running: Option<usize>,
+    ulm: usize,
+    cpl: usize,
+    cores: Option<u64>,
+    vbs: Option<u64>,
+}
+impl Environment {
+    pub fn summary(&self, run: &crate::model::Run) -> String {
+        let missing = "미확인";
+        let total = run
+            .frames
+            .iter()
+            .rev()
+            .find_map(|f| f.mem.as_ref().ok())
+            .map_or(missing.into(), |m| format!("{:.0} MiB", m.total));
+        let cores = self.cores.map_or(missing.into(), |n| n.to_string());
+        let version = self
+            .version
+            .as_deref()
+            .unwrap_or("설치 정보 없음 또는 미확인");
+        let count = self.running.map_or(missing.into(), |n| format!("{n}대"));
+        let modes = match self.running {
+            None => missing.into(),
+            Some(0) => "해당 없음".into(),
+            Some(n) => format!(
+                "ULM {}대 · CPL0 {}대 · 미확인 {}대",
+                self.ulm,
+                self.cpl,
+                n.saturating_sub(self.ulm + self.cpl)
+            ),
+        };
+        format!(
+            "\n환경 · 측정 종료 무렵\n물리 CPU 코어 {cores} · 논리 CPU {} · 전체 RAM(Windows 인식) {total}\nVMware Workstation {version} · 켜진 VM {count}\nMonitor Mode {modes} · VBS {}\n",
+            run.logical,
+            inventory::vbs(self.vbs)
+        )
+    }
+}
+fn environment() -> Environment {
+    let mut e = Environment::default();
+    vm::read(true, Some(&mut e));
+    if let Some(com) = wmi::Com::init() {
+        e.cores = com
+            .connect(r"ROOT\CIMV2")
+            .ok()
+            .and_then(|d| d.rows("SELECT NumberOfCores FROM Win32_Processor"))
+            .and_then(|rows| {
+                rows.iter()
+                    .try_fold(0u64, |n, r| n.checked_add(r.num("NumberOfCores")?))
+            })
+            .filter(|n| *n > 0);
+        e.vbs = com
+            .connect(r"ROOT\Microsoft\Windows\DeviceGuard")
+            .ok()
+            .and_then(|d| d.one("Win32_DeviceGuard"))
+            .and_then(|r| r.num("VirtualizationBasedSecurityStatus"));
+    }
+    e
+}
+// 관리 서비스가 멈춰도 완료된 표본을 보존한다. 지연된 조회는 겹쳐 실행하지 않는다.
+pub fn bounded_environment(stop: &std::sync::mpsc::Receiver<()>) -> Environment {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return Environment::default();
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release)
+        }
+    }
+    let guard = Guard;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _guard = guard;
+        let _ = tx.send(environment());
+    });
+    for _ in 0..50 {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(e) => return e,
+            Err(mpsc::RecvTimeoutError::Timeout) if stop.try_recv().is_err() => continue,
+            _ => break,
+        }
+    }
+    Environment::default()
+}
 pub struct Info {
     pub text: String,
     pub guide: String,
@@ -121,7 +223,7 @@ fn inventory(with_vm: bool) -> Info {
     if let Some(first) = intro {
         text.push_str(&first)
     }
-    let hardware = vm::read(with_vm);
+    let hardware = vm::read(with_vm, None);
     let sec = inventory::security(&com, &db);
     let guide = format!(
         "VMware Workstation    {}\n{sec}\n{}\n\nULM은 Windows의 가상화 기능을 거쳐 VM을 실행하는 방식이에요.\nVBS는 Windows의 가상화 기반 보안 기능입니다.\nULM은 조사할 단서이며, 느려졌다는 증거가 아닙니다.\n같은 작업에서 끊김이 반복되는지 먼저 비교해 보세요. VBS는 그대로 두세요.\n\n업그레이드를 검토한다면\n25H2부터 Hyper-V 사용 여부를 보여 주는 기능이 추가됐습니다.\nWindows 호환성과 변경 사항을 공식 출시 문서에서 확인하세요.\n현재 작업을 마친 뒤 백업과 점검 일정을 따로 잡으세요. 자동 설치는 하지 않습니다.\n\n공식 자료    VMware Workstation & Fusion 26H1\nhttps://blogs.vmware.com/cloud-foundation/2026/05/14/announcing-vmware-workstation-and-fusion-26h1/",

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "hacknyang-boost"
-version = "0.1.0-preview.3"
+version = "0.1.0-preview.4-dev"
 dependencies = [
  "windows",
  "windows-sys",

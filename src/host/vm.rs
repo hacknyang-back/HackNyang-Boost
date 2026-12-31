@@ -235,7 +235,31 @@ fn details(s: &mut String, p: &Path, runner: &Path, procs: &[(u32, u64)]) -> Opt
     let _ = writeln!(s, "  Monitor Mode  {name}    PID·생성 시각 대조\n{status}");
     Some(())
 }
-pub fn read(present: bool) -> String {
+fn version(raw: &str) -> Option<String> {
+    let mut parts = raw.split('.');
+    let [a, b, c, d] = [parts.next()?, parts.next()?, parts.next()?, parts.next()?];
+    if parts.next().is_some() || !raw.bytes().all(|v| v.is_ascii_digit() || v == b'.') {
+        return None;
+    }
+    Some(format!(
+        "{}.{}.{}.{}",
+        a.parse::<u16>().ok()?,
+        b.parse::<u16>().ok()?,
+        c.parse::<u16>().ok()?,
+        d.parse::<u32>().ok()?
+    ))
+}
+#[test]
+fn version_only() {
+    assert_eq!(
+        version("17.6.3.24583834").as_deref(),
+        Some("17.6.3.24583834")
+    );
+    for s in ["", "17.1.1.1\n개인", "17.2.3.4.5", "VM.exe"] {
+        assert!(version(s).is_none())
+    }
+}
+pub fn read(present: bool, mut summary: Option<&mut super::Environment>) -> String {
     if !present {
         return "설치 정보 없음 · 일반 PC 진단 유지\n".into();
     }
@@ -243,8 +267,11 @@ pub fn read(present: bool) -> String {
         return "설치 정보 없음 또는 조회 제한 · 일반 PC 진단 유지\n".into();
     };
     let version = value("ProductVersion")
-        .filter(|s| s.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        .and_then(|s| version(&s))
         .unwrap_or("미확인".into());
+    if let Some(e) = summary.as_deref_mut() {
+        e.version = Some(version.clone())
+    }
     let mut s = format!("설치 버전  {version}\n");
     let runner = PathBuf::from(root).join("vmrun.exe");
     let procs = crate::collect::vm_hosts().ok();
@@ -274,6 +301,20 @@ pub fn read(present: bool) -> String {
     let files = lines.collect::<Vec<_>>();
     if count != Some(files.len()) {
         s.push_str("목록 불일치\n");
+        return s;
+    }
+    if let Some(e) = summary {
+        e.running = count;
+        for f in files.iter().take(64) {
+            let p = Path::new(f);
+            if allowed(p) && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("vmx")) {
+                match mode(p, procs.as_deref().unwrap_or_default()) {
+                    Some(("ULM", ..)) => e.ulm += 1,
+                    Some(("CPL0", ..)) => e.cpl += 1,
+                    _ => {}
+                }
+            }
+        }
         return s;
     }
     let _ = writeln!(s, "공식 실행 목록  {}대", files.len());

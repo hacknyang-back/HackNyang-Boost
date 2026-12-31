@@ -219,7 +219,22 @@ fn persistent(points: &[Option<Value>]) -> bool {
         .any(|w| w.iter().all(|v| v.is_some_and(|v| v.active)))
 }
 pub fn analyze(run: &Run) -> Verdict {
-    decide(&Input::from(run))
+    let mut v = decide(&Input::from(run));
+    if run.marks.is_empty()
+        && run.frames.iter().any(|f| {
+            f.gap.is_none()
+                && (f.cpu.is_err()
+                    || f.mem.is_err()
+                    || f.apps.is_err()
+                    || f.disks.is_err()
+                    || f.links.is_err())
+        })
+    {
+        v.title = "일부 지표를 확인할 수 없어요".into();
+        v.observations
+            .push("빠진 값은 전체 기록에서 확인하세요.".into());
+    }
+    v
 }
 
 fn decide(input: &Input) -> Verdict {
@@ -229,6 +244,13 @@ fn decide(input: &Input) -> Verdict {
         ..Default::default()
     };
     let ranges = &input.ranges;
+    if ranges.is_empty() && input.valid.contains(&false) {
+        v.title = "측정이 중간에 끊겼어요".into();
+        v.next = "연결과 전원 상태가 안정되면 다시 측정해 주세요.".into();
+        v.observations
+            .push("빠진 구간을 앞뒤 값으로 채우지 않았어요.".into());
+        return v;
+    }
     if ranges.is_empty() {
         v.observations
             .push("표시한 순간이 없어 증상과의 관련성을 판단할 수 없어요.".into());

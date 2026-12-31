@@ -337,7 +337,11 @@ fn timeline(run: &Run) -> String {
     s
 }
 impl Report {
+    #[cfg(test)]
     pub fn new(run: Run) -> Self {
+        Self::with_environment(run, crate::host::Environment::default())
+    }
+    pub fn with_environment(run: Run, environment: crate::host::Environment) -> Self {
         let verdict = analyze(&run);
         let frames = by_slot(&run).into_iter().flatten().collect::<Vec<_>>();
         let stats = stats(&frames);
@@ -348,6 +352,8 @@ impl Report {
             verdict.evidence,
             quality(&run, &frames)
         );
+        let env = environment.summary(&run);
+        let details = details + &env;
         let mut shared = format!(
             "{product}   ·   읽기 전용 진단 요약\n경과 {:.2}초   유효 구간 {valid}개   표시 {}회   사건 {}개\n\n{}\n{}\n{}\n\n",
             run.elapsed,
@@ -358,6 +364,7 @@ impl Report {
             verdict.next,
             product = crate::PRODUCT
         );
+        shared.push_str(&env);
         for (label, (value, sub)) in LABELS.iter().zip(&stats) {
             let _ = writeln!(shared, "{label}   {value}   {sub}");
         }
@@ -407,11 +414,7 @@ impl Report {
     }
 }
 pub fn save(summary: &str) -> std::io::Result<String> {
-    use std::{
-        fs::OpenOptions,
-        io::Write,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::time::{SystemTime, UNIX_EPOCH};
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -421,14 +424,49 @@ pub fn save(summary: &str) -> std::io::Result<String> {
         .parent()
         .ok_or(std::io::ErrorKind::NotFound)?
         .to_owned();
-    if folder.metadata()?.is_dir() {
-        let mut file = OpenOptions::new()
+    save_in(&folder, name, summary)
+}
+fn save_in(folder: &std::path::Path, name: String, summary: &str) -> std::io::Result<String> {
+    save_with(folder, name, summary, |p| {
+        std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(folder.join(&name))?;
+            .open(p)
+    })
+}
+fn save_with(
+    folder: &std::path::Path,
+    name: String,
+    summary: &str,
+    create: impl FnOnce(&std::path::Path) -> std::io::Result<std::fs::File>,
+) -> std::io::Result<String> {
+    use std::io::Write;
+    if folder.metadata()?.is_dir() {
+        let mut file = create(&folder.join(&name))?;
         file.write_all(summary.replace('\n', "\r\n").as_bytes())?;
         file.sync_all()?;
         return Ok(name);
     }
     Err(std::io::ErrorKind::NotFound.into())
+}
+#[test]
+fn denied_save_is_an_error() {
+    use std::io::ErrorKind;
+    let r = save_with(std::path::Path::new("."), "test".into(), "", |_| {
+        Err(ErrorKind::PermissionDenied.into())
+    });
+    assert_eq!(r.unwrap_err().kind(), ErrorKind::PermissionDenied);
+}
+#[test]
+fn invalid_destination() {
+    let exe = std::env::current_exe().unwrap();
+    assert!(save_in(&exe, "test".into(), "").is_err());
+    assert!(
+        save_in(
+            exe.parent().unwrap(),
+            exe.file_name().unwrap().to_str().unwrap().into(),
+            ""
+        )
+        .is_err()
+    );
 }

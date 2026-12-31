@@ -190,6 +190,8 @@ impl Canvas {
                         GREEN,
                         if state.stopping {
                             "측정을 정리하고 있어요"
+                        } else if state.remaining == 0 {
+                            "측정 환경을 확인하고 있어요"
                         } else if state.started.is_none() {
                             "기준값을 읽고 있어요"
                         } else {

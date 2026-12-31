@@ -39,6 +39,14 @@ pub fn memory(db: &Db) -> Option<String> {
     }
     Some(s)
 }
+pub fn vbs(code: Option<u64>) -> &'static str {
+    match code {
+        Some(0) => "사용 안 함",
+        Some(1) => "구성됨 · 미실행",
+        Some(2) => "실행 중",
+        _ => "미확인",
+    }
+}
 pub fn security(com: &Com, db: &Db) -> String {
     let hv = match db
         .one("Win32_OptionalFeature WHERE Name='Microsoft-Hyper-V-All'")
@@ -57,15 +65,9 @@ pub fn security(com: &Com, db: &Db) -> String {
         .connect(r"ROOT\Microsoft\Windows\DeviceGuard")
         .ok()
         .and_then(|d| d.one("Win32_DeviceGuard"));
-    let vbs = match dg
+    let vbs = vbs(dg
         .as_ref()
-        .and_then(|r| r.num("VirtualizationBasedSecurityStatus"))
-    {
-        Some(0) => "사용 안 함",
-        Some(1) => "구성됨 · 미실행",
-        Some(2) => "실행 중",
-        _ => "미확인",
-    };
+        .and_then(|r| r.num("VirtualizationBasedSecurityStatus")));
     let integrity = |k| yes(dg.as_ref().and_then(|r| r.integrity(k)));
     format!(
         "VBS  {vbs}    메모리 무결성 구성  {}    실행  {}\nHyper-V 전체 기능  {hv}    실행 대기 스레드  {queue}\n",

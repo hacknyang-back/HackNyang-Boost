@@ -435,6 +435,20 @@ impl Snapshot {
         }
     }
 }
+fn links_changed(a: &Reading<Interfaces>, b: &Reading<Interfaces>) -> bool {
+    match (a, b) {
+        (Ok(a), Ok(b)) => {
+            a.len() != b.len()
+                || a.iter().any(|(k, x)| {
+                    b.get(k).is_none_or(|y| {
+                        x.up != y.up || x.physical != y.physical || x.speed != y.speed
+                    })
+                })
+        }
+        (Err(_), Err(_)) => false,
+        _ => true,
+    }
+}
 fn interruption(dt: f64, wall: Option<Duration>, missed: bool) -> Option<String> {
     if wall.is_none_or(|d| (d.as_secs_f64() - dt).abs() > 0.5) {
         Some("시계 변경 또는 절전".into())
@@ -452,7 +466,7 @@ use std::sync::{
 pub struct Job {
     changed: Arc<AtomicBool>,
     pub ready: Receiver<Instant>,
-    pub result: Receiver<Run>,
+    pub result: Receiver<(Run, crate::host::Environment)>,
     stop: SyncSender<()>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -464,8 +478,9 @@ impl Job {
         let changed = Arc::new(AtomicBool::new(false));
         let devices = changed.clone();
         let worker = thread::Builder::new().name("수집".into()).spawn(move || {
-            if let Some(run) = measure(tx, rx, &devices) {
-                let _ = done.send(run);
+            if let Some(run) = measure(tx, &rx, &devices) {
+                let info = crate::host::bounded_environment(&rx);
+                let _ = done.send((run, info));
             }
         })?;
         Ok(Self {
@@ -486,12 +501,14 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         self.cancel();
-        if let Some(t) = self.worker.take() {
+        if let Some(t) = self.worker.take()
+            && t.is_finished()
+        {
             let _ = t.join();
         }
     }
 }
-fn measure(tx: SyncSender<Instant>, rx: Receiver<()>, changed: &AtomicBool) -> Option<Run> {
+fn measure(tx: SyncSender<Instant>, rx: &Receiver<()>, changed: &AtomicBool) -> Option<Run> {
     let mut query = pdh::Query::new();
     let logical = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
     let mut ids = BTreeMap::new();
@@ -521,8 +538,11 @@ fn measure(tx: SyncSender<Instant>, rx: Receiver<()>, changed: &AtomicBool) -> O
             (at.round() as u32).max(last + 1).min(SECONDS - 1)
         };
         let dt = curr.at.duration_since(prev.at).as_secs_f64();
-        let gap = if changed.swap(false, Ordering::Relaxed) {
-            Some("장치 구성 변경".into())
+        let gap = if changed.swap(false, Ordering::Relaxed)
+            || prev.disk.changed(&curr.disk)
+            || links_changed(&prev.net, &curr.net)
+        {
+            Some("장치 변경 또는 절전 알림".into())
         } else {
             interruption(
                 dt,
@@ -596,6 +616,18 @@ mod tests {
         assert!(interruption(10., Some(Duration::from_secs(10)), true).is_some());
         assert!(interruption(1., None, false).is_some());
         assert!(interruption(1., Some(Duration::from_secs(10)), false).is_some());
+    }
+    #[test]
+    fn disconnected_or_denied() {
+        let denied = Err(error(ERROR_ACCESS_DENIED));
+        assert!(apps(&denied, &Ok(Tasks::default()), 1., 1).is_err());
+        let a = Ok(Interfaces::from([((1, 1), Adapter::default())]));
+        let mut b = a.clone();
+        assert!(!links_changed(&a, &b));
+        b.as_mut().unwrap().get_mut(&(1, 1)).unwrap().up = true;
+        assert!(links_changed(&a, &b));
+        assert!(links_changed(&a, &Ok(Interfaces::new())));
+        assert!(links_changed(&a, &Err(error(ERROR_ACCESS_DENIED))));
     }
     #[test]
     fn native_pair() {

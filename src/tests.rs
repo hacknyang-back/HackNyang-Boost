@@ -97,6 +97,23 @@ fn no_marks() {
     assert!(analyze(&r).observations[0].contains("표시한 순간이 없어"));
 }
 #[test]
+fn incomplete_unmarked_run() {
+    let mut r = fixture();
+    r.marks.clear();
+    r.frames.clear();
+    let report = Report::new(r);
+    assert_eq!(report.valid, 0);
+    assert!(report.shared.contains("측정이 중간에 끊겼어요"));
+    assert!(!report.shared.contains("바꿀 설정이 없습니다"));
+}
+#[test]
+fn unmarked_access_denied() {
+    let mut r = fixture();
+    r.marks.clear();
+    r.frames[10].apps = Err(error(5));
+    assert_eq!(analyze(&r).title, "일부 지표를 확인할 수 없어요");
+}
+#[test]
 fn early_late_and_overlapping() {
     assert_eq!(windows(&[0.1, 2.5, 4.5, 59.9]), vec![(0, 10), (49, 60)]);
     let mut r = fixture();
@@ -201,6 +218,16 @@ fn different_work() {
 fn summary_allowlist() {
     let r = Report::new(fixture());
     assert!(r.timeline.contains("민감표식"));
+    for field in [
+        "Monitor Mode 미확인",
+        "VMware Workstation",
+        "VBS 미확인",
+        "물리 CPU 코어",
+        "전체 RAM(Windows 인식) 16000 MiB",
+        "켜진 VM 미확인",
+    ] {
+        assert!(r.shared.contains(field));
+    }
     for s in ["민감표식", "Private", ".exe", ":\\", "접근 거부"] {
         assert!(!r.shared.contains(s))
     }
