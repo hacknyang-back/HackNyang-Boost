@@ -10,7 +10,6 @@ struct Fake {
     missing: bool,
     ignore: bool,
     switch_on_read: Cell<u32>,
-    crash: Option<PathBuf>,
 }
 impl Adapter for Fake {
     fn read(&mut self, _: &Plan) -> Result<Setting> {
@@ -30,12 +29,6 @@ impl Adapter for Fake {
         self.writes += 1;
         if !self.ignore {
             self.value = v.clone();
-        }
-        if let Some(path) = &self.crash {
-            let mut file = File::create(path).unwrap();
-            file.write_all(b"2").unwrap();
-            file.sync_all().unwrap();
-            std::process::exit(73)
         }
         if self.fail {
             return Err("오류");
@@ -88,7 +81,6 @@ fn setup(vm: bool) -> (Approval, Fake) {
             missing: false,
             ignore: false,
             switch_on_read: Cell::new(0),
-            crash: None,
         },
     )
 }
@@ -208,9 +200,48 @@ fn retry_undo() {
         Ok(State::Restored)
     );
 }
+// 복구를 검증하는 부모도 디스크에서만 시험값을 읽는다.
+struct DiskFake {
+    path: PathBuf,
+    crash: bool,
+    writes: usize,
+}
+impl Adapter for DiskFake {
+    fn read(&mut self, p: &Plan) -> Result<Setting> {
+        let text = fs::read_to_string(&self.path).map_err(|_| "시험 파일 읽기 실패")?;
+        [&p.before, &p.after]
+            .into_iter()
+            .find(|s| format!("{s:?}") == text)
+            .cloned()
+            .ok_or("시험값 손상")
+    }
+    fn set(&mut self, v: &Setting) -> Result<()> {
+        self.writes += 1;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .share_mode(0)
+            .custom_flags(0x00200000)
+            .open(&self.path)
+            .unwrap();
+        write!(file, "{v:?}").unwrap();
+        file.sync_all().unwrap();
+        if self.crash {
+            std::process::exit(73)
+        }
+        Ok(())
+    }
+}
 #[test]
 fn child_exit_after_write() {
-    let (mut a, mut f) = setup(false);
+    crash_cycle(false, "power_tests::child_exit_after_write")
+}
+#[test]
+fn t11_child_exit_after_write() {
+    crash_cycle(true, "power_tests::t11_child_exit_after_write")
+}
+fn crash_cycle(vm: bool, test: &str) {
+    let (mut a, _) = setup(vm);
     if let Ok(root) = std::env::var("BOOST_TEST_CHILD") {
         let path = PathBuf::from(root);
         assert_eq!(
@@ -225,18 +256,28 @@ fn child_exit_after_write() {
                 .starts_with("격리-")
         );
         a.dir = path;
-        f.crash = Some(a.dir.join("fake.state"));
+        let mut f = DiskFake {
+            path: a.dir.join("fake.state"),
+            crash: true,
+            writes: 0,
+        };
         execute(&mut f, &a, Step::Apply).unwrap();
         panic!();
     }
+    let mut f = DiskFake {
+        path: a.dir.join("fake.state"),
+        crash: false,
+        writes: 0,
+    };
+    let original = format!("{:?}", a.plan.before);
+    fs::write(&f.path, &original).unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "power_tests::child_exit_after_write"])
+        .args(["--exact", test])
         .env("BOOST_TEST_CHILD", &a.dir)
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(73));
-    assert_eq!(fs::read(a.dir.join("fake.state")).unwrap(), b"2");
-    f.value = Setting::Scheme(2);
+    assert_eq!(f.read(&a.plan).unwrap(), a.plan.after);
     assert_eq!(execute(&mut f, &a, Step::Inspect), Ok(State::Uncertain));
     assert_eq!(execute(&mut f, &a, Step::Restore), Ok(State::Uncertain));
     assert_eq!(f.writes, 0);
@@ -244,7 +285,8 @@ fn child_exit_after_write() {
         execute(&mut f, &a, Step::ConfirmRecovery),
         Ok(State::Restored)
     );
-    assert_eq!(f.value, a.plan.before);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), original);
+    assert_eq!(execute(&mut f, &a, Step::Inspect), Ok(State::Restored));
     assert_eq!(f.writes, 1);
 }
 #[test]

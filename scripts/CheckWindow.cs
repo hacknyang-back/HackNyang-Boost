@@ -12,6 +12,22 @@ using System.Collections.Generic;
 using System.Globalization;
 
 class CheckWindow {
+ [StructLayout(LayoutKind.Sequential)] struct FocusInfo {public int size,flags; public IntPtr active,focus,capture,menu,move,caret; public Rectangle area;}
+ [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid,ref FocusInfo info);
+ [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
+ static void PostEnter(int id){
+ var info=new FocusInfo{size=Marshal.SizeOf(typeof(FocusInfo))};
+ uint pid;
+ var tid=GetWindowThreadProcessId(w,out pid);
+ var target=GetDlgItem(w,id);
+ var sw=Stopwatch.StartNew();
+ while(!GetGUIThreadInfo(tid,ref info)||info.focus!=target){
+ if(sw.ElapsedMilliseconds>3000)throw new Exception("시험 창 초점 미확인 "+id);
+ Thread.Sleep(25);
+ }
+ if(pid!=p.Id||target==IntPtr.Zero||!PostMessage(target,256,(IntPtr)13,IntPtr.Zero))throw new Exception("시험 키 전송 실패");
+ Note("시험 창 초점 확인 "+id);
+ }
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool PostMessage(IntPtr w,uint msg,IntPtr wp,IntPtr lp);
  [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr w,int id);
  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr w);
@@ -77,13 +93,13 @@ class CheckWindow {
  }
  return count;
  }
- static void Snap(string name){
+ static void Snap(string name,uint flags=3){
  Thread.Sleep(200);
  Rectangle r;GetClientRect(w,out r);
  using(var bmp=new Bitmap(r.Width,r.Height))
  using(var g=Graphics.FromImage(bmp)){
  var dc=g.GetHdc();
- var ok=PrintWindow(w,dc,3);
+ var ok=PrintWindow(w,dc,flags);
  g.ReleaseHdc(dc);
  if(!ok)throw new Exception("창 캡처 실패");
  bmp.Save(Path.Combine(output,name+".png"),ImageFormat.Png);
@@ -210,14 +226,43 @@ class CheckWindow {
  Note(detail.Split(new[]{"■ 시작 앱"},StringSplitOptions.None)[0]);
  Click(106);WaitFor(101,5000);
  }else if(args[2]=="keys"){
- PostMessage(GetDlgItem(w,101),256,(IntPtr)13,IntPtr.Zero);
+ PostEnter(101);
  WaitFor(108,6000);Thread.Sleep(150);
- PostMessage(GetDlgItem(w,108),256,(IntPtr)13,IntPtr.Zero);
- Thread.Sleep(200);p.Refresh();
- if(!p.MainWindowTitle.Contains("표시 1회"))throw new Exception("키보드 표시 실패");
+ PostEnter(108);
+ var timer=Stopwatch.StartNew();
+ for(;;){
+ p.Refresh();
+ var title=new StringBuilder(256);
+ SendMessage(w,13,title.Capacity,title);
+ if(title.ToString().Contains("표시 1회"))break;
+ if(timer.ElapsedMilliseconds>3000)throw new Exception("키보드 표시 실패");
+ Thread.Sleep(25);
+ }
+ Note("표시 확인 ms "+timer.ElapsedMilliseconds);
  PostMessage(GetDlgItem(w,108),256,(IntPtr)9,IntPtr.Zero);
  PostMessage(GetDlgItem(w,108),256,(IntPtr)27,IntPtr.Zero);
  WaitFor(101,6000);Note("Enter 시작·표시와 Esc 중단 확인");
+ }else if(args[2]=="three"){
+ for(int round=1;round<=3;round++){
+ Click(101);WaitFor(108,10000);Thread.Sleep(59000);
+ WaitFor(103,15000);Click(103);Click(111);
+ string details=Text();
+ if(!details.Contains(round+"회   ") || details.Split(new[]{"유효 60개"},StringSplitOptions.None).Length!=round+1)throw new Exception("회차 수 또는 표본 누락");
+ if((round==3)!=details.Contains("효과 판정 보류"))throw new Exception("비교 조건 확인 필요");
+ Note(details);Snap("compare"+round);
+ if(round==3){
+ var field=GetDlgItem(w,109);
+ var lines=SendMessage(field,0xBA,IntPtr.Zero,IntPtr.Zero).ToInt32();
+ Note("비교 창 표시 줄 수 "+lines);
+ if(lines<16)throw new Exception("비교 줄 누락");
+ Thread.Sleep(800);
+ Snap("compare-client",1);
+ Snap("compare-full");
+ SendMessage(field,0xB6,IntPtr.Zero,(IntPtr)3);
+ Snap("compare-scroll",1);
+ }
+ Click(106);
+ }
  }else if(args[2]=="quick"){
  Snap("home");Click(101);WaitFor(108,10000);Click(108);Snap("measuring");Click(102);WaitFor(101,5000);Snap("cancel");Click(101);WaitFor(108,10000);
  }else if(args[2]=="starts"){
