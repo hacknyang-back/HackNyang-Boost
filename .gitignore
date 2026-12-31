@@ -1,0 +1,8 @@
+/target/
+/artifacts/
+/evidence/
+/dist/
+/*.txt.tmp
+/*.pdb
+/Boost-summary-*.txt
+/boost-samples*.json
