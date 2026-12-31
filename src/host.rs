@@ -33,7 +33,8 @@ fn run(cmd: &mut Command) -> Option<String> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .creation_flags(0x08000000)
+        // 조회 명령은 표준 입출력을 모두 지정한다. 별도의 콘솔 호스트는 필요 없다.
+        .creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS)
         .spawn()
         .ok()?;
     let mut pipe = child.stdout.take()?.take(1048577);
@@ -203,6 +204,9 @@ pub fn read() -> Info {
     inventory(true)
 }
 fn inventory(with_vm: bool) -> Info {
+    // VMware 공식 도구가 끝난 후 WMI를 초기화해 두 작업의 메모리 정점이 겹치지 않게 한다.
+    let started = crate::collect::utc();
+    let hardware = vm::read(with_vm, None);
     let Some(com) = wmi::Com::init() else {
         return Info {
             text: "로컬 조회 초기화 실패".into(),
@@ -215,15 +219,11 @@ fn inventory(with_vm: bool) -> Info {
             guide: String::new(),
         };
     };
-    let mut text = format!(
-        "조회 시작  {}    ·    별도 시점의 호스트 상태\n",
-        crate::collect::utc()
-    );
+    let mut text = format!("조회 시작  {}    ·    별도 시점의 호스트 상태\n", started);
     let (intro, apps) = inventory::processes(&db).unzip();
     if let Some(first) = intro {
         text.push_str(&first)
     }
-    let hardware = vm::read(with_vm, None);
     let sec = inventory::security(&com, &db);
     let guide = format!(
         "VMware Workstation    {}\n{sec}\n{}\n\nULM은 Windows의 가상화 기능을 거쳐 VM을 실행하는 방식이에요.\nVBS는 Windows의 가상화 기반 보안 기능입니다.\nULM은 조사할 단서이며, 느려졌다는 증거가 아닙니다.\n같은 작업에서 끊김이 반복되는지 먼저 비교해 보세요. VBS는 그대로 두세요.\n\n업그레이드를 검토한다면\n25H2부터 Hyper-V 사용 여부를 보여 주는 기능이 추가됐습니다.\nWindows 호환성과 변경 사항을 공식 출시 문서에서 확인하세요.\n현재 작업을 마친 뒤 백업과 점검 일정을 따로 잡으세요. 자동 설치는 하지 않습니다.\n\n공식 자료    VMware Workstation & Fusion 26H1\nhttps://blogs.vmware.com/cloud-foundation/2026/05/14/announcing-vmware-workstation-and-fusion-26h1/",
