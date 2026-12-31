@@ -168,7 +168,21 @@ class CheckWindow {
  try{
  Note(DateTime.UtcNow.ToString("o")+"  논리 CPU "+Environment.ProcessorCount);
  Start(exe);
- if(args[2]=="keys"){
+ if(args[2]=="host"){
+ Click(110);
+ var sw=Stopwatch.StartNew();
+ long peak=0;
+ while(!IsWindowEnabled(GetDlgItem(w,106))||!IsWindowVisible(GetDlgItem(w,106))){
+ if(sw.Elapsed.TotalSeconds>50)throw new Exception("상세 조회 시간 초과");
+ p.Refresh();peak=Math.Max(peak,p.WorkingSet64);Thread.Sleep(100);
+ }
+ var detail=Text();
+ if(!detail.Contains("조회 완료"))throw new Exception("상세 조회 실패");
+ Snap("host");
+ Note("상세 조회 ms "+sw.ElapsedMilliseconds+"  본체 상주 최대 MiB "+peak/1048576.0);
+ Note(detail.Split(new[]{"■ 시작 앱"},StringSplitOptions.None)[0]);
+ Click(106);WaitFor(101,5000);
+ }else if(args[2]=="keys"){
  PostMessage(GetDlgItem(w,101),256,(IntPtr)13,IntPtr.Zero);
  WaitFor(108,6000);Thread.Sleep(150);
  PostMessage(GetDlgItem(w,108),256,(IntPtr)13,IntPtr.Zero);

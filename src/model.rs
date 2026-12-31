@@ -65,8 +65,15 @@ pub struct Apps {
     pub valid: usize,
 }
 
+#[derive(Debug, Default)]
+pub struct Activity {
+    pub cpu: [Option<f64>; 2],
+    pub n: [usize; 2],
+    pub queue: Option<u64>,
+}
 #[derive(Debug)]
 pub struct Frame {
+    pub activity: Activity,
     pub slot: u32,
     pub at: f64,
     pub dt: f64,

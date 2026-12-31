@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 fn fixture() -> Run {
     let frames = (1..=60)
         .map(|slot| Frame {
+            activity: Activity::default(),
             slot,
             at: slot as f64,
             dt: 1.,

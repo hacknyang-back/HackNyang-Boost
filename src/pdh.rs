@@ -40,7 +40,7 @@ impl Counter {
         }
         v.FirstValue.try_into().map_err(|_| "잘못된 누적값".into())
     }
-    fn array(&self) -> Reading<Values> {
+    fn array(&self, disk: bool) -> Reading<Values> {
         let h = self.0.clone()?;
         let (mut bytes, mut count) = (0, 0);
         let status = unsafe { PdhGetRawCounterArrayW(h, &mut bytes, &mut count, null_mut()) };
@@ -75,7 +75,10 @@ impl Counter {
                 continue;
             };
             let name = String::from_utf16_lossy(&tail[..n]);
-            if !name.starts_with(|c: char| c.is_ascii_digit()) {
+            if disk && !name.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
+            if !disk && family(&name).is_none() {
                 continue;
             }
             let v = x.RawValue;
@@ -89,7 +92,12 @@ impl Counter {
             );
         }
         if map.is_empty() {
-            Err("물리 디스크 인스턴스 없음".into())
+            Err(if disk {
+                "물리 디스크 인스턴스 없음"
+            } else {
+                "대상 앱 없음"
+            }
+            .into())
         } else {
             Ok(map)
         }
@@ -99,12 +107,16 @@ type Values = BTreeMap<String, Reading<(u64, u64)>>;
 pub struct Query {
     q: Reading<PDH_HQUERY>,
     disk: [Counter; 5],
+    processes: [Counter; 3],
+    queue: Counter,
     pages: [Counter; 2],
     bases: [Reading<f64>; 2],
     ids: BTreeMap<String, u32>,
 }
 pub struct Raw {
     disks: [Reading<Values>; 5],
+    processes: [Reading<Values>; 3],
+    queue: Reading<u64>,
     pages: [Reading<u64>; 2],
 }
 impl Query {
@@ -126,10 +138,15 @@ impl Query {
         .map(|s| Counter::open(q.clone(), &format!(r"\PhysicalDisk(*)\{s}")));
         let pages = ["Pages Input/sec", "Pages Output/sec"]
             .map(|s| Counter::open(q.clone(), &format!(r"\Memory\{s}")));
+        let processes = ["ID Process", "Elapsed Time", "% Processor Time"]
+            .map(|name| Counter::open(q.clone(), &format!(r"\Process(*)\{name}")));
+        let queue = Counter::open(q.clone(), r"\System\Processor Queue Length");
         let bases = [disk[0].base(), disk[1].base()];
         Self {
             q,
             disk,
+            processes,
+            queue,
             pages,
             bases,
             ids: BTreeMap::new(),
@@ -141,10 +158,15 @@ impl Query {
             if s == 0 { Ok(()) } else { Err(error(s)) }
         });
         Raw {
+            processes: self
+                .processes
+                .each_ref()
+                .map(|c| ok.clone().and_then(|_| c.array(false))),
+            queue: ok.clone().and_then(|_| self.queue.single()),
             disks: self
                 .disk
                 .each_ref()
-                .map(|c| ok.clone().and_then(|_| c.array())),
+                .map(|c| ok.clone().and_then(|_| c.array(true))),
             pages: self
                 .pages
                 .each_ref()
@@ -168,7 +190,13 @@ impl Query {
         }
         let mut out = BTreeMap::new();
         for name in names {
-            let next = self.ids.len() as u32 + 1;
+            let Some(next) = name
+                .split_whitespace()
+                .next()
+                .and_then(|x| x.parse::<u32>().ok())
+            else {
+                continue;
+            };
             let id = *self.ids.entry(name.clone()).or_insert(next);
             let pair = |r: &Raw, i: usize| {
                 r.disks[i]
@@ -212,7 +240,46 @@ impl Query {
         Ok(out)
     }
 }
+fn family(name: &str) -> Option<usize> {
+    let s = name.split('#').next()?.to_ascii_lowercase();
+    match s.as_str() {
+        "vmware-vmx" => Some(1),
+        "chrome" | "msedge" | "firefox" | "opera" | "brave" => Some(0),
+        _ => None,
+    }
+}
 impl Raw {
+    fn group(&self) -> Option<BTreeMap<(u64, u64), (usize, u64)>> {
+        let [pid, created, busy] = &self.processes;
+        let mut map = BTreeMap::new();
+        for (name, v) in pid.as_ref().ok()? {
+            let birth = created.as_ref().ok()?.get(name)?.as_ref().ok()?.0;
+            let key = (v.as_ref().ok()?.0, birth);
+            let ticks = busy.as_ref().ok()?.get(name)?.as_ref().ok()?.0;
+            if key.0 == 0 || birth == 0 || map.insert(key, (family(name)?, ticks)).is_some() {
+                return None;
+            }
+        }
+        Some(map)
+    }
+    pub fn activity(&self, b: &Raw, dt: f64, logical: u32) -> Activity {
+        let mut result = Activity {
+            queue: b.queue.clone().ok(),
+            ..Default::default()
+        };
+        if let (Some(old), Some(new)) = (self.group(), b.group()) {
+            for (id, (kind, time)) in new {
+                if let Some(&(prev, t)) = old.get(&id)
+                    && prev == kind
+                    && let Some(d) = time.checked_sub(t)
+                {
+                    *result.cpu[kind].get_or_insert(0.) += d as f64 / (dt * 1e5 * logical as f64);
+                    result.n[kind] += 1;
+                }
+            }
+        }
+        result
+    }
     pub fn pages(&self, b: &Raw, dt: f64) -> [Reading<f64>; 2] {
         [0, 1].map(|i| Ok(delta(self.pages[i].clone()?, b.pages[i].clone()?)? as f64 / dt))
     }

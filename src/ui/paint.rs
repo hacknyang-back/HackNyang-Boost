@@ -130,6 +130,7 @@ impl Canvas {
     fn body(&self, state: &State) {
         self.panel([0, 0, WIDTH + 2, HEIGHT + 2], 0, BG);
         let tag = match state.page {
+            Page::Host => "내 PC  /  시스템 정보",
             Page::Home => "내 PC  /  1분 진단",
             Page::Active => "내 PC  /  측정 중",
             Page::Result => "내 PC  /  측정 결과",
@@ -329,6 +330,9 @@ impl Canvas {
                 self.panel([23, 60, 706, 412], 14, WHITE);
                 self.label([36, 65, 675, 32], 18, true, INK, DT_LEFT, &state.status());
                 let note = match state.page {
+                    Page::Host => {
+                        "별도 시점의 조회입니다. 이 화면의 앱 정보는 공유 요약에 포함되지 않습니다."
+                    }
                     Page::Why => {
                         "관찰과 원인 후보를 구분합니다. 권한이 없는 앱은 분석에서 제외합니다."
                     }

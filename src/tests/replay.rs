@@ -40,6 +40,7 @@ fn synthetic_replay() {
                 let cores = parts[6..].iter().map(|s| number(s)).collect::<Vec<_>>();
                 r.logical = cores.len() as u32;
                 r.frames.push(Frame {
+                    activity: Activity::default(),
                     slot: r.frames.len() as u32 + 1,
                     at: f64::NAN,
                     dt: f64::NAN,

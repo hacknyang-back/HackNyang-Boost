@@ -29,6 +29,7 @@ const BACK: i32 = 106;
 const SAVE: i32 = 107;
 const MARK: i32 = 108;
 const EDIT: i32 = 109;
+const HOST: i32 = 110;
 const WIDTH: i32 = 752;
 const HEIGHT: i32 = 554;
 fn wide(text: &str) -> Vec<u16> {
@@ -74,10 +75,13 @@ enum Page {
     Why,
     Trace,
     Preview,
+    Host,
 }
 #[derive(Default)]
 struct State {
     page: Page,
+    host: String,
+    query: Option<Receiver<String>>,
     job: Option<Job>,
     started: Option<Instant>,
     marks: Vec<f64>,
@@ -102,6 +106,7 @@ impl State {
                 self.remaining,
                 self.marks.len()
             ),
+            Page::Host => "호스트 상세 진단".into(),
             Page::Home => "1분 진단".into(),
             Page::Result => self.report.as_ref().unwrap().verdict.title.clone(),
             Page::Why => "판단 근거와 수집 품질".into(),
@@ -119,13 +124,14 @@ impl State {
             caption(child(w, EDIT), "");
         }
         unsafe {
-            for i in START..=EDIT {
+            for i in START..=HOST {
                 ShowWindow(child(w, i), SW_HIDE);
             }
             let focus = match page {
                 Page::Home => {
                     caption(child(w, START), "지금 느려요");
-                    place(w, START, 231, 399, 290, 57);
+                    place(w, START, 119, 399, 275, 57);
+                    place(w, HOST, 407, 399, 226, 57);
                     START
                 }
                 Page::Active => {
@@ -144,12 +150,16 @@ impl State {
                     }
                     WHY
                 }
-                Page::Why | Page::Trace | Page::Preview => {
-                    let r = self.report.as_ref().unwrap();
-                    let text = match page {
-                        Page::Why => &r.details,
-                        Page::Trace => &r.timeline,
-                        _ => &r.shared,
+                Page::Why | Page::Trace | Page::Preview | Page::Host => {
+                    let text = if page == Page::Host {
+                        &self.host
+                    } else {
+                        let r = self.report.as_ref().unwrap();
+                        match page {
+                            Page::Why => &r.details,
+                            Page::Trace => &r.timeline,
+                            _ => &r.shared,
+                        }
                     };
                     let edit = child(w, EDIT);
                     let font = paint::font(scale(w), 15, false);
@@ -161,7 +171,21 @@ impl State {
                     caption(edit, &text.replace('\n', "\r\n"));
                     SendMessageW(edit, EM_SETSEL, 0, 0);
                     place(w, EDIT, 30, 103, 692, 330);
+                    caption(
+                        child(w, BACK),
+                        if page == Page::Host && self.report.is_none() {
+                            "처음으로"
+                        } else if page == Page::Host {
+                            "판단 근거로"
+                        } else {
+                            "결과로 돌아가기"
+                        },
+                    );
                     place(w, BACK, 30, 482, 156, 47);
+                    EnableWindow(child(w, BACK), i32::from(self.query.is_none()));
+                    if page == Page::Why {
+                        place(w, HOST, 516, 482, 206, 47);
+                    }
                     if page == Page::Preview {
                         place(w, SAVE, 516, 482, 206, 47);
                     }
@@ -174,6 +198,28 @@ impl State {
     }
     fn command(&mut self, w: HWND, id: i32) {
         match (self.page, id) {
+            (Page::Home | Page::Why, HOST) if self.query.is_none() => {
+                self.host = "Windows와 연결된 장치를 확인하고 있습니다. 잠시 기다려 주세요.".into();
+                let (tx, rx) = mpsc::sync_channel(1);
+                self.query = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::host::read());
+                });
+                self.show(w, Page::Host);
+                unsafe {
+                    SetTimer(w, 3, 150, None);
+                }
+            }
+            (Page::Host, BACK | 2) if self.query.is_none() => {
+                self.show(
+                    w,
+                    if self.report.is_some() {
+                        Page::Why
+                    } else {
+                        Page::Home
+                    },
+                );
+            }
             (Page::Home | Page::Result, START) => {
                 if self.saving.is_some() {
                     return;
@@ -242,6 +288,23 @@ impl State {
         }
     }
     fn timer(&mut self, w: HWND, id: usize) {
+        if id == 3 {
+            if let Some(rx) = &self.query {
+                self.host = match rx.try_recv() {
+                    Ok(s) => s,
+                    Err(TryRecvError::Empty) => return,
+                    _ => "조회 실패".into(),
+                };
+                self.query = None;
+                unsafe {
+                    KillTimer(w, 3);
+                }
+                if self.page == Page::Host {
+                    self.show(w, Page::Host);
+                }
+            }
+            return;
+        }
         if id == 2 {
             let Some(rx) = &self.saving else { return };
             self.notice = match rx.try_recv() {
@@ -315,6 +378,7 @@ fn controls(w: HWND) {
             "요약 파일 저장",
             "방금 끊겼어요",
             "",
+            "호스트 상세 진단",
         ]
         .iter()
         .enumerate()
@@ -505,7 +569,7 @@ pub fn run() {
             }
             if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize {
                 let id = GetDlgCtrlID(GetFocus());
-                if (START..EDIT).contains(&id) {
+                if (START..EDIT).contains(&id) || id == HOST {
                     SendMessageW(w, WM_COMMAND, id as usize, 0);
                     continue;
                 }

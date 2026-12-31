@@ -445,6 +445,7 @@ fn measure(tx: SyncSender<Instant>, rx: Receiver<()>, changed: &AtomicBool) -> O
         };
         let [pages_in, pages_out] = prev.disk.pages(&curr.disk, dt);
         let mut frame = Frame {
+            activity: prev.disk.activity(&curr.disk, dt, logical),
             slot,
             at,
             dt,

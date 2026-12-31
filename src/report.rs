@@ -91,6 +91,34 @@ fn stats(frames: &[&Frame]) -> [(String, String); 4] {
 pub const LABELS: [&str; 4] = ["CPU 사용률", "가용 메모리", "디스크 지연", "네트워크"];
 fn quality(run: &Run, valid: &[&Frame]) -> String {
     let mut s = String::new();
+    for (idx, label) in ["브라우저", "VM 호스트"].iter().enumerate() {
+        let values = valid
+            .iter()
+            .filter_map(|f| f.activity.cpu[idx])
+            .collect::<Vec<_>>();
+        if let Some(v) = avg(values.iter().copied()) {
+            let _ = writeln!(
+                s,
+                "{label} CPU 평균 {v:.2}%   최대 {:.2}%   유효 {}개",
+                values.iter().copied().fold(0., f64::max),
+                values.len()
+            );
+        } else {
+            let _ = writeln!(s, "{label} · 대상 없음 또는 확인 불가");
+        }
+    }
+    let together = valid
+        .iter()
+        .filter(|f| f.activity.cpu.iter().all(|v| v.is_some_and(|x| x > 0.)))
+        .count();
+    let queue = valid.iter().filter_map(|f| f.activity.queue).max();
+    let _ = writeln!(
+        s,
+        "동시 CPU 활동 확인 {together}개 구간    대기 스레드 최대 {}\n같은 시각의 활동만으로 자원 경합을 확정할 수 없습니다.",
+        queue
+            .map(|q| q.to_string())
+            .unwrap_or_else(|| "미확인".into())
+    );
     let _ = writeln!(
         s,
         "수집 시작  {}    경과 {:.3}초    표본 {}개 / 유효 구간 {}개",
@@ -225,6 +253,16 @@ fn timeline(run: &Run) -> String {
                 m.commit,
                 m.limit
             ))
+        );
+        let a = &f.activity;
+        let _ = writeln!(
+            s,
+            "동시 활동   브라우저 {} ({}개)   VM 호스트 {} ({}개)   대기 스레드 {}",
+            number(a.cpu[0], 2, "%"),
+            a.n[0],
+            number(a.cpu[1], 2, "%"),
+            a.n[1],
+            number(a.queue.map(|x| x as f64), 0, "")
         );
         let num = |x: &Reading<f64>| fmt(x, |n| format!("{n:.2}"));
         let _ = writeln!(

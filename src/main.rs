@@ -2,6 +2,7 @@
 
 mod collect;
 mod diagnose;
+mod host;
 mod model;
 mod pdh;
 mod report;
