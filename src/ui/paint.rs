@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    diagnose::{by_slot, windows},
-    report::LABELS,
-};
+use crate::diagnose::{by_slot, windows};
 
 const fn rgb(n: u32) -> u32 {
     (n & 255) << 16 | (n & 0xff00) | (n >> 16)
@@ -125,12 +122,27 @@ impl Canvas {
         self.label([69, 15, 135, 36], 21, true, INK, DT_LEFT, PRODUCT);
         self.label([162, 20, 380, 30], 14, false, SOFT, DT_LEFT, tag);
         self.panel([598, 19, 124, 30], 15, MINT);
-        self.label([598, 19, 124, 30], 13, true, GREEN, DT_CENTER, "읽기 전용");
+        self.label(
+            [598, 19, 124, 30],
+            13,
+            true,
+            GREEN,
+            DT_CENTER,
+            if hacknyang_boost::session::ISOLATED {
+                "격리 연습"
+            } else if hacknyang_boost::session::ENABLED {
+                "승인 필요"
+            } else {
+                "읽기 전용"
+            },
+        );
     }
     fn body(&self, state: &State) {
         self.panel([0, 0, WIDTH + 2, HEIGHT + 2], 0, BG);
         let tag = match state.page {
             Page::Host => "내 PC  /  시스템 정보",
+            Page::Guide => "내 PC  /  VMware 안내",
+            Page::Power | Page::Consent => "내 PC  /  전원 계획",
             Page::Compare => "측정 결과  /  회차 비교",
             Page::Home => "내 PC  /  1분 진단",
             Page::Active => "내 PC  /  측정 중",
@@ -144,37 +156,21 @@ impl Canvas {
             Page::Home | Page::Active => {
                 self.panel([30, 68, 692, 409], 22, WHITE);
                 if state.page == Page::Home {
-                    self.center(108, 17, true, GREEN, "60초 동안 살펴볼게요");
-                    self.center(147, 32, true, INK, "평소 하던 일을 계속해 주세요");
+                    let (headline, sub) = state.health.unwrap_or((
+                        "잠시 상태를 확인할게요",
+                        "CPU와 메모리를 먼저 살펴보고 있어요.",
+                    ));
+                    self.center(98, 16, true, GREEN, "내 컴퓨터 빠른 확인");
+                    self.center(133, 32, true, INK, headline);
+                    self.center(190, 17, false, SOFT, sub);
+                    self.panel([89, 244, 574, 49], 13, BG);
                     self.center(
-                        208,
-                        17,
+                        254,
+                        15,
                         false,
-                        SOFT,
-                        "끊기는 순간에 버튼을 누르면 그 전후의 변화를 비교합니다.",
+                        INK,
+                        "평소 작업을 1분간 계속하고, 끊길 때마다 버튼을 눌러 주세요.",
                     );
-                    self.panel([89, 274, 574, 81], 14, BG);
-                    for (i, name) in ["CPU", "메모리", "디스크", "네트워크"].iter().enumerate()
-                    {
-                        let x = 93 + i as i32 * 142;
-                        self.label([x, 284, 142, 29], 16, true, INK, DT_CENTER, name);
-                        self.label(
-                            [x, 314, 142, 25],
-                            14,
-                            false,
-                            SOFT,
-                            DT_CENTER,
-                            [
-                                "코어별 사용률",
-                                "가용량과 커밋",
-                                "요청당 지연",
-                                "수신과 송신",
-                            ][i],
-                        );
-                        if i != 0 {
-                            self.panel([x, 296, 1, 37], 0, LINE)
-                        }
-                    }
                     self.center(
                         495,
                         14,
@@ -257,23 +253,38 @@ impl Canvas {
                         report.run.marks.len()
                     ),
                 );
-                for (i, line) in v.observations.iter().enumerate() {
-                    self.label(
-                        [50, 113 + i as i32 * 21, 655, 21],
-                        14,
-                        false,
-                        SOFT,
-                        DT_LEFT,
-                        line,
-                    );
-                }
-                self.label([50, 175, 652, 25], 15, true, GREEN, DT_LEFT, &v.next);
-                for (i, ((main, note), label)) in report.stats.iter().zip(LABELS).enumerate() {
-                    let x = 30 + i as i32 * 176;
-                    self.panel([x, 220, 164, 98], 12, WHITE);
-                    self.label([x + 13, 226, 142, 24], 14, false, SOFT, DT_LEFT, label);
-                    self.label([x + 13, 250, 145, 34], 20, true, INK, DT_LEFT, main);
-                    self.label([x + 13, 286, 145, 23], 13, false, SOFT, DT_LEFT, note);
+                let simple = if v.title == "지금은 바꿀 설정이 없습니다" {
+                    if report.run.marks.is_empty() {
+                        "표시한 순간이 없어 끊김의 원인을 판단하기 어려워요."
+                    } else {
+                        "표시한 순간에 반복해서 나타난 문제를 찾지 못했어요."
+                    }
+                } else if v.title.contains("반복") {
+                    "느려짐과 함께 나타난 단서예요. 원인을 확정하려면 다시 확인해 주세요."
+                } else {
+                    "확인한 내용과 비교 조건은 ‘판단 근거’에서 볼 수 있어요."
+                };
+                self.label([50, 116, 650, 28], 16, false, SOFT, DT_LEFT, simple);
+                self.label([50, 161, 652, 29], 15, true, GREEN, DT_LEFT, &v.next);
+                self.panel([30, 219, 692, 88], 12, WHITE);
+                self.label(
+                    [49, 228, 412, 28],
+                    16,
+                    true,
+                    INK,
+                    DT_LEFT,
+                    "이름과 경로를 뺀 결과 한 파일",
+                );
+                self.label(
+                    [49, 261, 417, 29],
+                    14,
+                    false,
+                    SOFT,
+                    DT_LEFT,
+                    "실행 파일 옆에 저장합니다. 자동 전송은 없어요.",
+                );
+                if !state.notice.is_empty() {
+                    self.center(303, 13, true, GREEN, &state.notice);
                 }
                 self.panel([30, 329, 692, 137], 14, WHITE);
                 self.label(
@@ -332,8 +343,10 @@ impl Canvas {
                 self.label([36, 65, 675, 32], 18, true, INK, DT_LEFT, &state.status());
                 let note = match state.page {
                     Page::Compare => {
-                        "설정 적용 기능은 잠겨 있습니다. 동일 작업과 부작용을 별도로 확인하세요."
+                        "회차별 차이만 보여 줍니다. 동일 작업과 부작용을 별도로 확인하세요."
                     }
+                    Page::Power | Page::Consent => "실제 변경과 복구는 별도 승인이 필요합니다.",
+                    Page::Guide => "자동 설치나 보안 설정 변경은 하지 않습니다.",
                     Page::Host => {
                         "별도 시점의 조회입니다. 이 화면의 앱 정보는 공유 요약에 포함되지 않습니다."
                     }
@@ -390,7 +403,11 @@ pub(super) fn button(d: &DRAWITEMSTRUCT) {
         let primary = matches!(d.CtlID as i32, START | MARK | SAVE);
         let disabled = d.itemState & ODS_DISABLED != 0;
         let down = d.itemState & ODS_SELECTED != 0;
-        let bg = if h > 50 { WHITE } else { BG };
+        let bg = if h > 50 || d.CtlID as i32 == POWER {
+            WHITE
+        } else {
+            BG
+        };
         let (fill, fg) = if disabled {
             (LINE, SOFT)
         } else if primary {
@@ -399,7 +416,7 @@ pub(super) fn button(d: &DRAWITEMSTRUCT) {
             (
                 if down {
                     MINT
-                } else if h > 50 {
+                } else if h > 50 || d.CtlID as i32 == POWER {
                     BG
                 } else {
                     WHITE

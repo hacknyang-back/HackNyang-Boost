@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, fmt::Write};
 pub struct Report {
     pub run: Run,
     pub verdict: Verdict,
+    #[cfg(test)]
     pub stats: [(String, String); 4],
     pub details: String,
     pub shared: String,
@@ -360,11 +361,43 @@ impl Report {
         for (label, (value, sub)) in LABELS.iter().zip(&stats) {
             let _ = writeln!(shared, "{label}   {value}   {sub}");
         }
-        shared.push_str("\n1초 간격 관찰입니다. 짧은 끊김과 외부 서비스 지연은 확인할 수 없습니다. 시스템 설정 변경 없음.");
+        shared.push_str("\n1초 간격 관찰입니다. 짧은 끊김과 외부 서비스 지연은 확인할 수 없습니다. 이 측정은 설정을 바꾸지 않습니다.");
+        shared.push_str("\n\n끊김 표시(시작 후 초) ");
+        for at in &run.marks {
+            let _ = write!(shared, " {at:.2}");
+        }
+        shared.push_str("\n초 | 전체 CPU% | 브라우저 CPU% | VM 호스트 CPU% | VM 프로세스 수 | 가용 MiB | 커밋 MiB | 페이지 출력/초 | 대기 스레드\n");
+        for (slot, f) in by_slot(&run).into_iter().enumerate() {
+            let Some(f) = f else {
+                let _ = writeln!(shared, "{} | 측정 공백", slot + 1);
+                continue;
+            };
+            let mem = f.mem.as_ref().ok();
+            let cell = |v: Option<f64>| number(v, 2, "");
+            let _ = writeln!(
+                shared,
+                "{} | {} | {} | {} | {} | {} | {} | {} | {}",
+                slot + 1,
+                cell(f.cpu.as_ref().ok().map(|c| c.total)),
+                cell(f.activity.cpu[0]),
+                cell(f.activity.cpu[1]),
+                f.activity.cpu[1]
+                    .map(|_| f.activity.n[1].to_string())
+                    .unwrap_or("미확인".into()),
+                cell(mem.map(|m| m.avail)),
+                cell(mem.map(|m| m.commit)),
+                cell(f.pages_out.as_ref().ok().copied()),
+                f.activity
+                    .queue
+                    .map(|q| q.to_string())
+                    .unwrap_or("미확인".into())
+            );
+        }
         let timeline = timeline(&run);
         Self {
             run,
             verdict,
+            #[cfg(test)]
             stats,
             details,
             shared,

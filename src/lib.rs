@@ -1,5 +1,10 @@
-//! 체크포인트 B 변경 엔진. 배포 GUI는 이 라이브러리에 연결하지 않는다.
-//! 승인 객체는 외부에서 구성할 수 없고, 이 빌드에는 발급 경로가 없다.
+//! 기본 배포는 읽기 전용이며 별도 격리 빌드는 프로젝트 내 시험 파일에만 쓴다.
+#[cfg(feature = "authorized-t01")]
+pub mod elevated;
+pub mod session;
+mod vault;
+#[cfg(all(feature = "authorized-t01", feature = "isolated"))]
+compile_error!("격리 시험과 운영용 경로는 동시에 포함할 수 없습니다.");
 mod native;
 use std::{
     fs::{self, File, OpenOptions},
@@ -53,12 +58,22 @@ impl Plan {
         }
     }
 }
-pub use native::{inspect_t01, inspect_t11, schemes};
+pub use native::{active_scheme, inspect_t01, inspect_t11, schemes};
+pub const BALANCED: u128 = 0x381b4222_f694_41f0_9685_ff5bb260df2e;
+pub const HIGH: u128 = 0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c;
+pub fn label(id: u128) -> &'static str {
+    match id {
+        BALANCED => "균형 조정",
+        HIGH => "고성능",
+        0xa1841308_3541_4fab_bc81_f71556f20b4a => "절전",
+        _ => "다른 계획",
+    }
+}
 trait Adapter {
     fn read(&mut self, p: &Plan) -> Result<Setting>;
     fn set(&mut self, value: &Setting) -> Result<()>;
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     Original,
     Applied,
@@ -154,6 +169,7 @@ fn execute(io: &mut impl Adapter, a: &Approval, step: Step) -> Result<State> {
         let actual = io.read(plan)?;
         if actual != plan.after {
             return if actual == plan.before {
+                outcome?;
                 Err("적용 후 원값 유지")
             } else {
                 Ok(State::Conflict)
@@ -231,6 +247,7 @@ fn execute(io: &mut impl Adapter, a: &Approval, step: Step) -> Result<State> {
     let actual = io.read(plan)?;
     if actual != plan.before {
         return if actual == plan.after {
+            outcome?;
             Err("복원 재조회 불일치")
         } else {
             Ok(State::Conflict)
@@ -245,16 +262,18 @@ fn read(f: &mut File) -> Result<String> {
         return Err(JOURNAL);
     }
     f.rewind().map_err(|_| JOURNAL)?;
-    let mut s = String::new();
-    f.read_to_string(&mut s).map_err(|_| JOURNAL)?;
-    Ok(s)
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).map_err(|_| JOURNAL)?;
+    vault::decode(&bytes)
 }
 fn persist(f: &mut File, old: &str, line: &str) -> Result<String> {
     if read(f)? != old {
         return Err(JOURNAL);
     }
+    let bytes = vault::protect(format!("{old}{line}").as_bytes(), true)?;
     f.seek(SeekFrom::End(0))
-        .and_then(|_| f.write_all(line.as_bytes()))
+        .and_then(|_| f.write_all(&(bytes.len() as u32).to_le_bytes()))
+        .and_then(|_| f.write_all(&bytes))
         .and_then(|_| f.sync_all())
         .map_err(|_| JOURNAL)?;
     let current = read(f)?;

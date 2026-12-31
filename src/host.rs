@@ -1,50 +1,159 @@
-use std::{os::windows::process::CommandExt, path::PathBuf, process::Command};
+mod inventory;
+mod vm;
+mod wmi;
+use std::{
+    io::Read,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
-pub fn system() -> Option<PathBuf> {
+pub fn known(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
-    let mut buf = [0; 1024];
-    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    (n > 0 && n < buf.len()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
-}
-pub fn read() -> String {
-    let fail = "호스트 상세 조회 불가 · Windows PowerShell 또는 조회 권한을 확인하세요.";
-    let Some(dir) = system() else {
-        return fail.into();
-    };
-    let shell = dir.join(r"WindowsPowerShell\v1.0");
-    let script = include_str!("host.ps1").trim_start_matches('\u{feff}');
-    let result = Command::new(shell.join("powershell.exe"))
-        .current_dir(&dir)
-        .env("PSModulePath", shell.join("Modules"))
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ])
-        .creation_flags(0x08000000)
-        .output();
-    match result {
-        Ok(r) if r.status.success() && !r.stdout.is_empty() => {
-            let mut text = String::new();
-            for line in String::from_utf8_lossy(&r.stdout).lines() {
-                if let Some(pair) = line.strip_prefix("@VM ") {
-                    text.push_str(
-                        &scheduling(pair).unwrap_or_else(|| "  실행 속도·CPU 배정 미확인".into()),
-                    );
-                } else {
-                    text.push_str(line);
-                }
-                text.push('\n');
-            }
-            text
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        if windows_sys::Win32::UI::Shell::SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p)
+            != 0
+        {
+            return None;
         }
-        _ => fail.into(),
+        let mut len = 0;
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        let path = std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, len));
+        windows_sys::Win32::System::Com::CoTaskMemFree(p.cast());
+        Some(path.into())
     }
 }
-// CIM 생성 시각은 마이크로초까지 표시된다. 같은 읽기 전용 핸들에서 재검증한다.
+fn run(cmd: &mut Command) -> Option<String> {
+    use std::time::{Duration, Instant};
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .creation_flags(0x08000000)
+        .spawn()
+        .ok()?;
+    let mut pipe = child.stdout.take()?.take(1048577);
+    let reader = std::thread::spawn(move || {
+        let mut bytes = vec![];
+        pipe.read_to_end(&mut bytes).ok()?;
+        (bytes.len() <= 1048576).then_some(bytes)
+    });
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().ok()? {
+            if !status.success() {
+                return None;
+            }
+            return String::from_utf8(reader.join().ok()??).ok();
+        }
+        if start.elapsed() > Duration::from_secs(8) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+fn power() -> String {
+    let mut s = String::new();
+    if let Ok(scheme) = hacknyang_boost::active_scheme() {
+        s.push_str(&format!(
+            "T01 현재    {}    {:032x}\n",
+            hacknyang_boost::label(scheme),
+            scheme
+        ));
+    } else {
+        s.push_str("T01 현재 계획 미확인\n")
+    }
+    if let Ok(plans) = hacknyang_boost::schemes() {
+        for g in plans {
+            s.push_str(&format!(
+                "  설치된 계획    {}    {g:032x}\n",
+                hacknyang_boost::label(g)
+            ))
+        }
+    }
+    let mut dir = [0; 1024];
+    let n = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), 1024) } as usize;
+    let list = n > 0
+        && n < 1024
+        && run(Command::new(
+            PathBuf::from(String::from_utf16_lossy(&dir[..n])).join("powercfg.exe"),
+        )
+        .args(["/powerthrottling", "list"]))
+        .is_some_and(|v| !v.trim().is_empty());
+    s.push_str(if list {
+        "T11  예외 목록 응답 있음 · 적용 보류\n"
+    } else {
+        "T11  예외 목록 확인 불가 · 적용 보류\n"
+    });
+    s
+}
+pub struct Info {
+    pub text: String,
+    pub guide: String,
+}
+pub fn read() -> Info {
+    inventory(true)
+}
+fn inventory(with_vm: bool) -> Info {
+    let Some(com) = wmi::Com::init() else {
+        return Info {
+            text: "로컬 조회 초기화 실패".into(),
+            guide: String::new(),
+        };
+    };
+    let Ok(db) = com.connect(r"ROOT\CIMV2") else {
+        return Info {
+            text: "Windows 관리 정보 조회 실패".into(),
+            guide: String::new(),
+        };
+    };
+    let mut text = format!(
+        "조회 시작  {}    ·    별도 시점의 호스트 상태\n",
+        crate::collect::utc()
+    );
+    let (intro, apps) = inventory::processes(&db).unzip();
+    if let Some(first) = intro {
+        text.push_str(&first)
+    }
+    let hardware = vm::read(with_vm);
+    let sec = inventory::security(&com, &db);
+    let guide = format!(
+        "VMware Workstation    {}\n{sec}\n{}\n\nULM은 Windows의 가상화 기능을 거쳐 VM을 실행하는 방식이에요.\nVBS는 Windows의 가상화 기반 보안 기능입니다.\nULM은 조사할 단서이며, 느려졌다는 증거가 아닙니다.\n같은 작업에서 끊김이 반복되는지 먼저 비교해 보세요. VBS는 그대로 두세요.\n\n업그레이드를 검토한다면\n25H2부터 Hyper-V 사용 여부를 보여 주는 기능이 추가됐습니다.\nWindows 호환성과 변경 사항을 공식 출시 문서에서 확인하세요.\n현재 작업을 마친 뒤 백업과 점검 일정을 따로 잡으세요. 자동 설치는 하지 않습니다.\n\n공식 자료    VMware Workstation & Fusion 26H1\nhttps://blogs.vmware.com/cloud-foundation/2026/05/14/announcing-vmware-workstation-and-fusion-26h1/",
+        hardware.lines().next().unwrap_or("미확인"),
+        if hardware.contains("Monitor Mode  ULM") {
+            "현재 실행 목록에서 ULM을 확인했어요."
+        } else {
+            "이번 조회에서 ULM은 확인되지 않았습니다."
+        }
+    );
+    for (title, body) in [
+        ("Windows 메모리  ·  MiB", inventory::memory(&db)),
+        ("가상화와 CPU 스케줄링", Some(sec)),
+        ("물리 저장장치와 볼륨  ·  GiB", inventory::storage(&com)),
+        (
+            "물리 NIC와 VMnet  ·  누적값",
+            crate::collect::network_info(),
+        ),
+        ("전원 계획과 실행 제한", Some(power())),
+        ("VMware Workstation", Some(hardware)),
+        ("시작 앱 등록", inventory::startup(&db)),
+        ("프로세스별 전용 상주 / 전용 커밋 / 전체 상주  ·  MiB", apps),
+    ] {
+        text.push_str(&format!(
+            "\n■ {title}\n{}",
+            body.as_deref().unwrap_or("조회 불가\n")
+        ));
+    }
+    text.push_str("조회 완료 · 각 항목은 수집 시각이 다를 수 있습니다.");
+    Info { text, guide }
+}
+
 fn scheduling(pair: &str) -> Option<String> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{Foundation::*, System::Threading::*};
@@ -95,15 +204,28 @@ fn scheduling(pair: &str) -> Option<String> {
             "제한 명시"
         };
         Some(format!(
-            "  사용 가능 논리 CPU  {affinity}    실행 속도  {status}\n  현재 프로세스 값입니다. T11 영구 예외 여부는 별도입니다."
+            "  우선순위 클래스 코드 {}    사용 가능 논리 CPU  {affinity}    실행 속도  {status}\n  현재 프로세스 값입니다. T11 영구 예외 여부는 별도입니다.",
+            GetPriorityClass(h)
         ))
     }
 }
 #[cfg(test)]
 #[test]
+fn inventory_without_vmware() {
+    let info = inventory(false);
+    assert!(info.text.contains("설치 정보 없음 · 일반 PC 진단 유지"));
+    assert!(info.text.contains("Windows 메모리"));
+    assert!(info.text.contains("프로세스별 전용 상주"));
+    assert!(info.text.contains("조회 완료"));
+}
+#[test]
 fn local_inventory() {
-    let text = read();
-    for l in text.lines().take_while(|l| !l.contains("시작 앱 등록")) {
+    let text = read().text;
+    for l in text
+        .lines()
+        .skip_while(|l| !l.starts_with("■ Windows"))
+        .take_while(|l| !l.contains("시작 앱 등록"))
+    {
         println!("{l}")
     }
     for l in text

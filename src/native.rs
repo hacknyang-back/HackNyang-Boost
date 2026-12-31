@@ -23,7 +23,7 @@ fn uuid(g: GUID) -> u128 {
         | (g.data3 as u128) << 64
         | u64::from_be_bytes(g.data4) as u128
 }
-fn active() -> Result<u128> {
+pub fn active_scheme() -> Result<u128> {
     let mut p = null_mut();
     unsafe {
         if PowerGetActiveScheme(null_mut(), &mut p) != 0 || p.is_null() {
@@ -59,7 +59,7 @@ pub fn schemes() -> Result<Vec<u128>> {
     Err("계획 수 초과")
 }
 pub fn inspect_t01(target: u128) -> Result<Plan> {
-    let before = active()?;
+    let before = active_scheme()?;
     let p = Plan {
         before: Setting::Scheme(before),
         after: Setting::Scheme(target),
@@ -276,7 +276,7 @@ impl Adapter for Windows {
                 if !available.contains(a) || !available.contains(b) {
                     return Err("원래 계획 또는 시험 계획 소실");
                 }
-                Ok(Setting::Scheme(active()?))
+                Ok(Setting::Scheme(active_scheme()?))
             }
             (Setting::Throttle { .. }, Setting::Throttle { .. }) => t11(),
             _ => Err("허용되지 않은 대상"),
@@ -288,7 +288,11 @@ impl Adapter for Windows {
                 if !schemes()?.contains(id) {
                     return Err("계획 없음");
                 }
-                if unsafe { PowerSetActiveScheme(null_mut(), &GUID::from_u128(*id)) } != 0 {
+                let status = unsafe { PowerSetActiveScheme(null_mut(), &GUID::from_u128(*id)) };
+                if status == ERROR_ACCESS_DENIED {
+                    return Err("권한 필요");
+                }
+                if status != 0 {
                     return Err("계획 지정 실패");
                 }
             }

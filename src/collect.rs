@@ -19,7 +19,7 @@ use windows_sys::{
     },
 };
 
-fn utc() -> String {
+pub fn utc() -> String {
     let mut t = SYSTEMTIME::default();
     unsafe { GetSystemTime(&mut t) };
     format!(
@@ -94,6 +94,43 @@ fn cpu(a: &Reading<Vec<u64>>, b: &Reading<Vec<u64>>, dt: f64) -> Reading<Cpu> {
     })
 }
 
+// 첫 화면은 약 1초간의 CPU·메모리만 다룬다. 60초 분석과 섞지 않는다.
+pub struct Quick(Instant, Reading<Vec<u64>>);
+impl Quick {
+    pub fn start() -> Self {
+        Self(
+            Instant::now(),
+            processors(unsafe { GetActiveProcessorCount(0xffff) }),
+        )
+    }
+    pub fn result(&self) -> (&'static str, &'static str) {
+        let b = processors(unsafe { GetActiveProcessorCount(0xffff) });
+        let elapsed = self.0.elapsed().as_secs_f64();
+        if (0.8..=2.).contains(&elapsed)
+            && let (Ok(cpu), Ok(mem)) = (cpu(&self.1, &b, elapsed), memory())
+            && mem.total > 0.
+            && mem.limit > 0.
+        {
+            if mem.avail / mem.total < 0.08 || mem.commit / mem.limit > 0.9 {
+                return (
+                    "메모리 여유가 적어요",
+                    "잠깐의 변화일 수 있어요. 평소 작업 중에 1분간 확인해 보세요.",
+                );
+            }
+            if cpu.total >= 90. {
+                return (
+                    "지금 컴퓨터가 바빠요",
+                    "잠깐의 변화일 수 있어요. 느린 순간을 표시해 주세요.",
+                );
+            }
+            return ("지금 괜찮아요", "방금 확인한 CPU와 메모리에 여유가 있어요.");
+        }
+        (
+            "1분 동안 확인해 볼까요?",
+            "짧은 확인만으로는 상태를 알기 어려워요.",
+        )
+    }
+}
 struct Handle(HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -220,7 +257,20 @@ struct Adapter {
     values: [u64; 6],
 }
 type Interfaces = BTreeMap<(u64, u128), Adapter>;
-fn adapters() -> Reading<Interfaces> {
+pub fn vm_hosts() -> Reading<Vec<(u32, u64)>> {
+    Ok(tasks()?
+        .by_key
+        .into_iter()
+        .filter(|(_, p)| p.name.eq_ignore_ascii_case("vmware-vmx.exe"))
+        .map(|(id, _)| id)
+        .collect())
+}
+pub fn network_info() -> Option<String> {
+    let mut out = String::new();
+    adapters(Some(&mut out)).ok()?;
+    Some(out)
+}
+fn adapters(mut detail: Option<&mut String>) -> Reading<Interfaces> {
     let mut ptr = null_mut();
     let status = unsafe { GetIfTable2(&mut ptr) };
     if status != 0 {
@@ -238,9 +288,46 @@ fn adapters() -> Reading<Interfaces> {
         );
         for r in rows {
             if r.Type == IF_TYPE_SOFTWARE_LOOPBACK
-                || r.InterfaceAndOperStatusFlags._bitfield & 0x82 != 0
+                || (detail.is_none() && r.InterfaceAndOperStatusFlags._bitfield & 0x82 != 0)
             {
                 continue;
+            }
+            if let Some(s) = detail.as_mut() {
+                use std::fmt::Write;
+                let virtual_net = [&r.Description[..], &r.Alias[..]].iter().find_map(|v| {
+                    let text = String::from_utf16_lossy(v);
+                    let suffix = text.split_once("VMnet")?.1;
+                    let n: String = suffix.chars().take_while(char::is_ascii_digit).collect();
+                    (!n.is_empty()).then_some(format!("VMnet{n}"))
+                });
+                if virtual_net.is_none() && r.InterfaceAndOperStatusFlags._bitfield & 0x82 != 0 {
+                    continue;
+                }
+                if virtual_net.is_none()
+                    && r.InterfaceAndOperStatusFlags._bitfield & 1 == 0
+                    && r.ReceiveLinkSpeed == 0
+                {
+                    continue;
+                }
+                let label = virtual_net.unwrap_or_else(|| {
+                    if r.InterfaceAndOperStatusFlags._bitfield & 1 != 0 {
+                        "물리 연결".into()
+                    } else {
+                        "기타 연결".into()
+                    }
+                });
+                let _ = writeln!(
+                    s,
+                    "{label}    {}    {} Mbps    오류 {}    드롭 {}",
+                    if r.OperStatus == IfOperStatusUp {
+                        "연결"
+                    } else {
+                        "미연결 또는 미확인"
+                    },
+                    r.ReceiveLinkSpeed / 1_000_000,
+                    r.InErrors.saturating_add(r.OutErrors),
+                    r.InDiscards.saturating_add(r.OutDiscards)
+                );
             }
             let g = r.InterfaceGuid;
             let guid = (g.data1 as u128) << 96
@@ -342,7 +429,7 @@ impl Snapshot {
             wall: SystemTime::now(),
             cores: processors(n),
             mem: memory(),
-            net: adapters(),
+            net: adapters(None),
             disk: q.sample(),
             tasks: tasks(),
         }

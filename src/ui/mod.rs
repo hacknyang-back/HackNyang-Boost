@@ -31,6 +31,11 @@ const MARK: i32 = 108;
 const EDIT: i32 = 109;
 const HOST: i32 = 110;
 const COMPARE: i32 = 111;
+const GUIDE: i32 = 112;
+const POWER: i32 = 113;
+const APPLY: i32 = 114;
+const RESTORE: i32 = 115;
+const APPROVE: i32 = 116;
 const WIDTH: i32 = 752;
 const HEIGHT: i32 = 554;
 fn wide(text: &str) -> Vec<u16> {
@@ -78,14 +83,23 @@ enum Page {
     Preview,
     Host,
     Compare,
+    Guide,
+    Power,
+    Consent,
 }
 #[derive(Default)]
 struct State {
     page: Page,
+    quick: Option<crate::collect::Quick>,
+    health: Option<(&'static str, &'static str)>,
+    review: Option<hacknyang_boost::session::Review>,
+    action_text: String,
+    undo: bool,
     host: String,
     history: crate::compare::History,
     comparison: String,
-    query: Option<Receiver<String>>,
+    guide: String,
+    query: Option<Receiver<crate::host::Info>>,
     job: Option<Job>,
     started: Option<Instant>,
     marks: Vec<f64>,
@@ -111,6 +125,9 @@ impl State {
                 self.marks.len()
             ),
             Page::Host => "호스트 상세 진단".into(),
+            Page::Guide => "VMware 실행 방식 알아보기".into(),
+            Page::Power => "전원 계획 확인과 복구".into(),
+            Page::Consent => "한 항목만 최종 확인".into(),
             Page::Compare => "최근 세 회차 비교".into(),
             Page::Home => "1분 진단".into(),
             Page::Result => self.report.as_ref().unwrap().verdict.title.clone(),
@@ -124,19 +141,32 @@ impl State {
         redraw(w);
     }
     fn show(&mut self, w: HWND, page: Page) {
+        if page != Page::Home {
+            unsafe {
+                KillTimer(w, 4);
+                KillTimer(w, 5);
+            }
+            self.health = None;
+            self.quick = None;
+        }
         self.page = page;
         if page == Page::Home || page == Page::Active || page == Page::Result {
             caption(child(w, EDIT), "");
         }
         unsafe {
-            for i in START..=COMPARE {
+            for i in START..=APPROVE {
                 ShowWindow(child(w, i), SW_HIDE);
             }
             let focus = match page {
                 Page::Home => {
                     caption(child(w, START), "지금 느려요");
-                    place(w, START, 119, 399, 275, 57);
-                    place(w, HOST, 407, 399, 226, 57);
+                    place(w, START, 115, 319, 272, 57);
+                    place(w, HOST, 402, 319, 236, 57);
+                    place(w, POWER, 248, 404, 256, 44);
+                    if self.quick.is_none() {
+                        self.quick = Some(crate::collect::Quick::start());
+                        SetTimer(w, 4, 1050, None);
+                    }
                     START
                 }
                 Page::Active => {
@@ -150,13 +180,25 @@ impl State {
                 }
                 Page::Result => {
                     caption(child(w, START), "다시 측정");
+                    place(w, SAVE, 478, 231, 222, 58);
                     for (i, id) in [WHY, TRACE, PREVIEW, START].iter().enumerate() {
                         place(w, *id, 30 + i as i32 * 176, 482, 164, 47)
                     }
                     WHY
                 }
-                Page::Why | Page::Trace | Page::Preview | Page::Host | Page::Compare => {
-                    let text = if page == Page::Compare {
+                Page::Why
+                | Page::Trace
+                | Page::Preview
+                | Page::Host
+                | Page::Compare
+                | Page::Guide
+                | Page::Power
+                | Page::Consent => {
+                    let text = if matches!(page, Page::Power | Page::Consent) {
+                        &self.action_text
+                    } else if page == Page::Guide {
+                        &self.guide
+                    } else if page == Page::Compare {
                         &self.comparison
                     } else if page == Page::Host {
                         &self.host
@@ -180,7 +222,13 @@ impl State {
                     place(w, EDIT, 30, 103, 692, 330);
                     caption(
                         child(w, BACK),
-                        if page == Page::Host && self.report.is_none() {
+                        if page == Page::Guide {
+                            "상세로 돌아가기"
+                        } else if page == Page::Consent {
+                            "취소"
+                        } else if page == Page::Power
+                            || (page == Page::Host && self.report.is_none())
+                        {
                             "처음으로"
                         } else if page == Page::Host {
                             "판단 근거로"
@@ -190,6 +238,32 @@ impl State {
                     );
                     place(w, BACK, 30, 482, 156, 47);
                     EnableWindow(child(w, BACK), i32::from(self.query.is_none()));
+                    if page == Page::Host && self.query.is_none() && !self.guide.is_empty() {
+                        place(w, GUIDE, 435, 482, 287, 47);
+                    }
+                    if page == Page::Power {
+                        place(w, APPLY, 282, 482, 208, 47);
+                        place(w, RESTORE, 500, 482, 222, 47);
+                        EnableWindow(
+                            child(w, APPLY),
+                            i32::from(self.review.as_ref().is_some_and(|r| r.can_apply)),
+                        );
+                        EnableWindow(
+                            child(w, RESTORE),
+                            i32::from(self.review.as_ref().is_some_and(|r| r.can_restore)),
+                        );
+                    }
+                    if page == Page::Consent {
+                        caption(
+                            child(w, APPROVE),
+                            if self.undo {
+                                "복구 한 건 승인"
+                            } else {
+                                "적용 한 건 승인"
+                            },
+                        );
+                        place(w, APPROVE, 218, 482, 218, 47);
+                    }
                     if page == Page::Why {
                         place(w, COMPARE, 294, 482, 210, 47);
                         place(w, HOST, 516, 482, 206, 47);
@@ -204,8 +278,62 @@ impl State {
             SetFocus(child(w, focus));
         }
     }
+    fn review(&mut self, w: HWND, note: &str) {
+        self.review = match hacknyang_boost::session::inspect() {
+            Ok(r) => {
+                self.action_text = format!(
+                    "{note}{}{}",
+                    if note.is_empty() { "" } else { "\n" },
+                    r.text
+                );
+                Some(r)
+            }
+            Err(e) => {
+                self.action_text =
+                    format!("{note}\n{e}\n기록 또는 현재 값을 확인할 수 없어 작업을 잠갔습니다.");
+                None
+            }
+        };
+        self.show(w, Page::Power);
+    }
     fn command(&mut self, w: HWND, id: i32) {
+        if self.saving.is_some() {
+            return;
+        }
         match (self.page, id) {
+            (Page::Home, POWER) => self.review(w, ""),
+            (Page::Power, BACK | 2) => self.show(w, Page::Home),
+            (Page::Host, GUIDE) if self.query.is_none() => self.show(w, Page::Guide),
+            (Page::Guide, BACK | 2) => self.show(w, Page::Host),
+            (Page::Power, APPLY | RESTORE) => {
+                self.undo = id == RESTORE;
+                if let Some(r) = &self.review
+                    && if self.undo {
+                        r.can_restore
+                    } else {
+                        r.can_apply
+                    }
+                {
+                    self.action_text = format!(
+                        "{}\n{}",
+                        if self.undo {
+                            "원래 값으로 복구할까요?"
+                        } else {
+                            "고성능 계획을 적용할까요?"
+                        },
+                        r.text
+                    );
+                    self.show(w, Page::Consent);
+                }
+            }
+            (Page::Consent, BACK | 2) => self.review(w, "취소했습니다. 변경하지 않았습니다."),
+            (Page::Consent, APPROVE) => {
+                if let Some(review) = self.review.take() {
+                    let msg =
+                        hacknyang_boost::session::confirm(&review, self.undo).unwrap_or_else(|s| s);
+                    self.review(w, msg);
+                }
+            }
             (Page::Why, COMPARE) => {
                 self.comparison = self.history.display();
                 self.show(w, Page::Compare);
@@ -285,14 +413,14 @@ impl State {
             {
                 self.show(w, Page::Result)
             }
-            (Page::Preview, SAVE) if self.saving.is_none() => {
+            (Page::Preview | Page::Result, SAVE) if self.saving.is_none() => {
                 let summary = self.report.as_ref().unwrap().shared.clone();
                 let (tx, rx) = mpsc::sync_channel(1);
                 self.saving = Some(rx);
                 std::thread::spawn(move || {
                     let _ = tx.send(report::save(&summary));
                 });
-                self.notice = "요약 저장 중".into();
+                self.notice = "결과 파일 한 개를 저장하고 있어요.".into();
                 redraw(w);
                 unsafe {
                     SetTimer(w, 2, 100, None);
@@ -302,10 +430,41 @@ impl State {
         }
     }
     fn timer(&mut self, w: HWND, id: usize) {
+        if id == 4 {
+            unsafe {
+                KillTimer(w, 4);
+            }
+            if let Some(q) = self.quick.take()
+                && self.page == Page::Home
+            {
+                self.health = Some(q.result());
+                redraw(w);
+                unsafe {
+                    SetTimer(w, 5, 15000, None);
+                }
+            }
+            return;
+        }
+        if id == 5 {
+            unsafe {
+                KillTimer(w, 5);
+            }
+            self.health = None;
+            if self.page == Page::Home {
+                self.quick = Some(crate::collect::Quick::start());
+                unsafe {
+                    SetTimer(w, 4, 1050, None);
+                }
+            }
+            return;
+        }
         if id == 3 {
             if let Some(rx) = &self.query {
                 self.host = match rx.try_recv() {
-                    Ok(s) => s,
+                    Ok(s) => {
+                        self.guide = s.guide;
+                        s.text
+                    }
                     Err(TryRecvError::Empty) => return,
                     _ => "조회 실패".into(),
                 };
@@ -390,11 +549,16 @@ fn controls(w: HWND) {
             "전체 기록",
             "공유용 요약",
             "결과로 돌아가기",
-            "요약 파일 저장",
+            "결과 파일 저장",
             "방금 끊겼어요",
             "",
             "호스트 상세 진단",
             "최근 세 회차 비교",
+            "VMware 실행 방식 · ULM",
+            "전원 계획 확인과 복구",
+            "고성능 적용 검토",
+            "원래대로 복구",
+            "한 건 승인",
         ]
         .iter()
         .enumerate()
@@ -584,8 +748,18 @@ pub fn run() {
                 continue;
             }
             if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize {
-                let id = GetDlgCtrlID(GetFocus());
-                if (START..EDIT).contains(&id) || id == HOST || id == COMPARE {
+                // 실제 키 이벤트는 메시지가 전달된 자식 컨트롤에 귀속한다.
+                // 설정 작업에는 활성 창의 실제 초점과 키 반복 방지를 추가로 요구한다.
+                let id = GetDlgCtrlID(msg.hwnd);
+                if msg.lParam & (1 << 30) != 0
+                    || GetParent(msg.hwnd) != w
+                    || IsWindowVisible(msg.hwnd) == 0
+                    || IsWindowEnabled(msg.hwnd) == 0
+                    || (id >= APPLY && (GetFocus() != msg.hwnd || GetActiveWindow() != w))
+                {
+                    continue;
+                }
+                if (START..EDIT).contains(&id) || (HOST..=APPROVE).contains(&id) {
                     SendMessageW(w, WM_COMMAND, id as usize, 0);
                     continue;
                 }
