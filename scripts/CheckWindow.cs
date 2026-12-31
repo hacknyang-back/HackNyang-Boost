@@ -26,6 +26,33 @@ class CheckWindow {
  [StructLayout(LayoutKind.Sequential)] struct Io {public ulong reads,writes,other,readBytes,writeBytes,otherBytes;}
  [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr buf,ref int len,bool sort,int family,int type,int reserved);
  [DllImport("iphlpapi.dll")] static extern uint GetExtendedUdpTable(IntPtr buf,ref int len,bool sort,int family,int type,int reserved);
+ [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+ struct Proc {public uint size,usage,id; public IntPtr heap; public uint module,threads,parent; public int priority; public uint flags; [MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string name;}
+ [DllImport("kernel32.dll")] static extern IntPtr CreateToolhelp32Snapshot(uint flags,uint pid);
+ [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snap, ref Proc row);
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern bool Process32NextW(IntPtr snap, ref Proc row);
+ static long TreeMemory(){
+ var h=CreateToolhelp32Snapshot(2,0);
+ var d=new Dictionary<int,int>();
+ long bytes=0;
+ try{
+ var r=new Proc();r.size=(uint)Marshal.SizeOf(typeof(Proc));
+ if(!Process32FirstW(h,ref r))throw new Exception("목록 조회 실패");
+ do{d[(int)r.id]=(int)r.parent;}while(Process32NextW(h,ref r));
+ }finally{CloseHandle(h);}
+ foreach(int id in d.Keys){
+ int current=id;
+ for(int step=0;step<5;step++){
+ if(current==p.Id){
+ try{using(var x=Process.GetProcessById(id)){bytes+=x.WorkingSet64;}}catch(ArgumentException){}catch(InvalidOperationException){}
+ break;
+ }
+ if(!d.TryGetValue(current,out current))break;
+ }
+ }
+ return bytes;
+ }
  static Process p;
  static IntPtr w;
  static string output;
@@ -139,7 +166,7 @@ class CheckWindow {
  }
  WaitFor(103,10000);Snap("result");
  Click(103);Snap("why");File.WriteAllText(Path.Combine(output,"why.txt"),Text());
- Click(106);Click(104);
+ Click(111);Snap("compare");if(!Text().Contains("세 회차") && !Text().Contains("최근 3회"))throw new Exception("회차 비교 실패");Click(106);Click(104);
  var raw=Text();
  // 로컬 기록의 앱 이름은 시험 산출물에 남기지 않는다.
  var safe=raw.Replace("\r","").Split('\n').Where(x=>!x.StartsWith("   ")).ToArray();
@@ -171,15 +198,15 @@ class CheckWindow {
  if(args[2]=="host"){
  Click(110);
  var sw=Stopwatch.StartNew();
- long peak=0;
+ long peak=0, tree=0;
  while(!IsWindowEnabled(GetDlgItem(w,106))||!IsWindowVisible(GetDlgItem(w,106))){
  if(sw.Elapsed.TotalSeconds>50)throw new Exception("상세 조회 시간 초과");
- p.Refresh();peak=Math.Max(peak,p.WorkingSet64);Thread.Sleep(100);
+ p.Refresh();peak=Math.Max(peak,p.WorkingSet64);tree=Math.Max(tree,TreeMemory());Thread.Sleep(100);
  }
  var detail=Text();
  if(!detail.Contains("조회 완료"))throw new Exception("상세 조회 실패");
  Snap("host");
- Note("상세 조회 ms "+sw.ElapsedMilliseconds+"  본체 상주 최대 MiB "+peak/1048576.0);
+ Note("본체와 자식 프로세스 합산 최대 상주 MiB "+tree/1048576.0);Note("상세 조회 ms "+sw.ElapsedMilliseconds+"  본체 상주 최대 MiB "+peak/1048576.0);
  Note(detail.Split(new[]{"■ 시작 앱"},StringSplitOptions.None)[0]);
  Click(106);WaitFor(101,5000);
  }else if(args[2]=="keys"){

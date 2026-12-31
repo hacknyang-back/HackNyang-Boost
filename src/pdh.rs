@@ -62,6 +62,7 @@ impl Counter {
             return Err("PDH 항목 범위 초과".into());
         }
         let mut map = Values::new();
+        let mut occurrence = BTreeMap::<String, usize>::new();
         for x in unsafe { slice::from_raw_parts(ptr, count as usize) } {
             let addr = x.szName as usize;
             let Some(off) = addr.checked_sub(ptr as usize) else {
@@ -81,6 +82,15 @@ impl Counter {
             if !disk && family(&name).is_none() {
                 continue;
             }
+            // 같은 쿼리 안에서 공급자가 같은 이름의 항목을 여러 번 반환한다.
+            // 회차 간 동일성은 아래 PID와 생성 시각의 쌍만으로 판별한다.
+            let name = if disk {
+                name
+            } else {
+                let index = occurrence.entry(name.clone()).or_default();
+                *index += 1;
+                format!("{name}#{index}")
+            };
             let v = x.RawValue;
             map.insert(
                 name,
@@ -291,5 +301,44 @@ impl Drop for Query {
                 PdhCloseQuery(q);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture(time: u64) -> Raw {
+        let values = |xs: [u64; 2]| {
+            Ok(Values::from([
+                ("chrome#1".into(), Ok((xs[0], 0))),
+                ("chrome#2".into(), Ok((xs[1], 0))),
+            ]))
+        };
+        Raw {
+            disks: std::array::from_fn(|_| Err("없음".into())),
+            pages: [Ok(0), Ok(0)],
+            queue: Ok(1),
+            processes: [values([1, 2]), values([5, 7]), values([time, 2 * time])],
+        }
+    }
+    #[test]
+    fn two_browser_processes_without_vm() {
+        let a = fixture(100000);
+        let b = fixture(200000);
+        let r = a.activity(&b, 1., 2);
+        assert_eq!(r.n, [2, 0]);
+        assert_eq!(r.cpu, [Some(1.5), None]);
+    }
+    #[test]
+    fn process_reuse_does_not_join() {
+        let a = fixture(100000);
+        let mut b = fixture(200000);
+        b.processes[1]
+            .as_mut()
+            .unwrap()
+            .insert("chrome#1".into(), Ok((9, 0)));
+        let r = a.activity(&b, 1., 2);
+        assert_eq!(r.n, [1, 0]);
+        assert_eq!(r.cpu, [Some(1.), None]);
     }
 }

@@ -122,7 +122,7 @@ Section 'VMware Workstation' {
     if($LASTEXITCODE -ne 0 -or $lines[0] -notmatch '^Total running VMs: (\d+)$' -or [int]$Matches[1] -ne ($lines.Count-1)){throw '목록 불일치'}
     "공식 실행 목록  $($lines.Count-1)대"
     $procs=@(Get-CimInstance Win32_Process -Filter "Name='vmware-vmx.exe'" -Property ProcessId,CreationDate,Priority,ExecutablePath)
-    "호스트 VM 프로세스 $($procs.Count)개    실행 경로 확인 $(@($procs|Where-Object ExecutablePath).Count)개"
+    "호스트 VM 프로세스 $($procs.Count)개    CIM에서 경로 확인 $(@($procs|Where-Object ExecutablePath).Count)개"
     for($i=1;$i -lt $lines.Count;$i++){
         try {
             $file=$lines[$i]
@@ -171,6 +171,7 @@ Section 'VMware Workstation' {
             }
             if(!$mode -or !$live){throw '현재 로그 확인 불가'}
             "  Monitor Mode  $mode    기본 우선순위 $($live.Priority)    PID·생성 시각 대조"
+            "@VM $($live.ProcessId) $($live.CreationDate.ToFileTimeUtc())"
         }catch{"  VM $i 세부 정보 일부 미확인 · 구성 또는 현재 로그 연결 불가"}
     }
     '가상 디스크의 참조 파일 크기는 전체 체인 점유량과 다를 수 있습니다. ULM만으로 병목을 확정하지 않습니다.'

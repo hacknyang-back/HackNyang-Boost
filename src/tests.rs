@@ -254,3 +254,23 @@ fn link_errors_are_separate() {
     assert!(analyze(&r).title.contains("오류·드롭"));
 }
 mod replay;
+
+#[test]
+fn three_rounds_and_baseline() {
+    let mut h = crate::compare::History::default();
+    for value in [10., 17., 12.] {
+        let mut r = fixture();
+        for f in &mut r.frames {
+            f.cpu.as_mut().unwrap().total = value;
+        }
+        h.record(&r);
+    }
+    assert!(h.display().contains("(+6.00)"));
+}
+#[test]
+fn comparison_stops_at_discontinuity() {
+    let mut r = fixture();
+    r.marks = vec![1.0];
+    r.frames[6].gap = Some("절전".into());
+    assert!(analyze(&r).title.contains("조건"));
+}

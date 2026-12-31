@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod collect;
+mod compare;
 mod diagnose;
 mod host;
 mod model;

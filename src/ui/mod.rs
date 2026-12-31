@@ -30,6 +30,7 @@ const SAVE: i32 = 107;
 const MARK: i32 = 108;
 const EDIT: i32 = 109;
 const HOST: i32 = 110;
+const COMPARE: i32 = 111;
 const WIDTH: i32 = 752;
 const HEIGHT: i32 = 554;
 fn wide(text: &str) -> Vec<u16> {
@@ -76,11 +77,14 @@ enum Page {
     Trace,
     Preview,
     Host,
+    Compare,
 }
 #[derive(Default)]
 struct State {
     page: Page,
     host: String,
+    history: crate::compare::History,
+    comparison: String,
     query: Option<Receiver<String>>,
     job: Option<Job>,
     started: Option<Instant>,
@@ -107,6 +111,7 @@ impl State {
                 self.marks.len()
             ),
             Page::Host => "호스트 상세 진단".into(),
+            Page::Compare => "최근 세 회차 비교".into(),
             Page::Home => "1분 진단".into(),
             Page::Result => self.report.as_ref().unwrap().verdict.title.clone(),
             Page::Why => "판단 근거와 수집 품질".into(),
@@ -124,7 +129,7 @@ impl State {
             caption(child(w, EDIT), "");
         }
         unsafe {
-            for i in START..=HOST {
+            for i in START..=COMPARE {
                 ShowWindow(child(w, i), SW_HIDE);
             }
             let focus = match page {
@@ -150,8 +155,10 @@ impl State {
                     }
                     WHY
                 }
-                Page::Why | Page::Trace | Page::Preview | Page::Host => {
-                    let text = if page == Page::Host {
+                Page::Why | Page::Trace | Page::Preview | Page::Host | Page::Compare => {
+                    let text = if page == Page::Compare {
+                        &self.comparison
+                    } else if page == Page::Host {
                         &self.host
                     } else {
                         let r = self.report.as_ref().unwrap();
@@ -184,6 +191,7 @@ impl State {
                     place(w, BACK, 30, 482, 156, 47);
                     EnableWindow(child(w, BACK), i32::from(self.query.is_none()));
                     if page == Page::Why {
+                        place(w, COMPARE, 294, 482, 210, 47);
                         place(w, HOST, 516, 482, 206, 47);
                     }
                     if page == Page::Preview {
@@ -198,6 +206,10 @@ impl State {
     }
     fn command(&mut self, w: HWND, id: i32) {
         match (self.page, id) {
+            (Page::Why, COMPARE) => {
+                self.comparison = self.history.display();
+                self.show(w, Page::Compare);
+            }
             (Page::Home | Page::Why, HOST) if self.query.is_none() => {
                 self.host = "Windows와 연결된 장치를 확인하고 있습니다. 잠시 기다려 주세요.".into();
                 let (tx, rx) = mpsc::sync_channel(1);
@@ -268,7 +280,9 @@ impl State {
                 self.notice.clear();
                 self.show(w, Page::Preview)
             }
-            (Page::Trace | Page::Preview | Page::Why, BACK | 2) if self.saving.is_none() => {
+            (Page::Trace | Page::Preview | Page::Why | Page::Compare, BACK | 2)
+                if self.saving.is_none() =>
+            {
                 self.show(w, Page::Result)
             }
             (Page::Preview, SAVE) if self.saving.is_none() => {
@@ -353,6 +367,7 @@ impl State {
         {
             run.marks = std::mem::take(&mut self.marks);
             run.ui_delay = self.delay;
+            self.history.record(&run);
             self.report = Some(Report::new(run));
             self.show(w, Page::Result);
         } else {
@@ -379,6 +394,7 @@ fn controls(w: HWND) {
             "방금 끊겼어요",
             "",
             "호스트 상세 진단",
+            "최근 세 회차 비교",
         ]
         .iter()
         .enumerate()
@@ -569,7 +585,7 @@ pub fn run() {
             }
             if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize {
                 let id = GetDlgCtrlID(GetFocus());
-                if (START..EDIT).contains(&id) || id == HOST {
+                if (START..EDIT).contains(&id) || id == HOST || id == COMPARE {
                     SendMessageW(w, WM_COMMAND, id as usize, 0);
                     continue;
                 }

@@ -519,6 +519,8 @@ mod tests {
         let b = Snapshot::capture(&q, n);
         let dt = b.at.duration_since(a.at).as_secs_f64();
         let c = cpu(&a.cores, &b.cores, dt).unwrap();
+        let activity = a.disk.activity(&b.disk, dt, n);
+        println!("브라우저와 VM 표본 {activity:?}");
         let disks = q.disks(&a.disk, &b.disk, dt);
         let net = links(&mut BTreeMap::new(), &a.net, &b.net, dt);
         let apps = apps(&a.tasks, &b.tasks, dt, n).unwrap();
