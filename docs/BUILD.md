@@ -30,11 +30,16 @@ $exe = ".\target\release\HackNyangBoost.exe"
 .\evidence\check.exe evidence\keyboard $exe keys
 .\evidence\check.exe evidence\background $exe minimized
 .\evidence\check.exe evidence\host $exe host
+.\evidence\check.exe evidence\earlyback $exe earlyback
+.\evidence\check.exe evidence\signals $exe signals
+.\evidence\check.exe evidence\design $exe design
 .\evidence\check.exe evidence\marked $exe marks
 .\evidence\check.exe evidence\plain $exe none
 .\evidence\check.exe evidence\practice .\target\practice\release\HackNyangBoost.exe isolated
 rustc --edition 2024 scripts\compare.rs -o evidence\compare.exe
 .\evidence\compare.exe evidence\marked
 ```
+
+signals는 시험 창에만 모의 전원·장치 알림을 보냅니다. design은 창 안에서만 밝기, 고대비, 작업 영역과 배율을 바꿔 화면에 들어가는지 확인합니다. 실제 Windows 설정을 바꾸지 않습니다. 각 시험은 한 번에 하나씩 실행하세요.
 
 위 실측 검증기는 해당 Windows 환경에서 영문 성능 카운터를 사용할 수 있어야 합니다. 네트워크 대조는 인터페이스를 하나만 식별할 때 수행합니다. 실측과 모의 시험을 구분하고 승인되지 않은 실제 설정 변경은 하지 마세요.

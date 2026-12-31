@@ -196,7 +196,58 @@ pub fn bounded_environment(stop: &std::sync::mpsc::Receiver<()>) -> Environment 
     }
     Environment::default()
 }
+// 요약은 화면에 필요한 수치만 다룬다. 앱 목록은 원래 상세 글에서만 제공한다.
+pub struct Overview {
+    pub memory: Option<crate::model::Memory>,
+    pub cores: String,
+    pub version: String,
+    pub count: String,
+    pub mode: String,
+    pub vbs: String,
+}
+fn overview(hardware: &str, sec: &str, db: &wmi::Db) -> Overview {
+    let unknown = || "미확인".to_owned();
+    let version = hardware
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("설치 버전  "))
+        .map_or_else(unknown, str::to_owned);
+    let count = hardware
+        .lines()
+        .find_map(|l| l.strip_prefix("공식 실행 목록  "))
+        .map_or_else(unknown, str::to_owned);
+    let ulm = hardware.matches("Monitor Mode  ULM").count();
+    let cpl = hardware.matches("Monitor Mode  CPL0").count();
+    let mode = match (ulm, cpl) {
+        (0, 0) if count == "0대" => "해당 없음".into(),
+        (0, 0) => unknown(),
+        (0, c) => format!("CPL0 {c}대"),
+        (u, 0) => format!("ULM {u}대"),
+        (u, c) => format!("ULM {u} · CPL0 {c}"),
+    };
+    let vbs = sec
+        .strip_prefix("VBS  ")
+        .and_then(|v| v.split_once("    "))
+        .map_or_else(unknown, |s| s.0.to_string());
+    let cores = db
+        .rows("SELECT NumberOfCores FROM Win32_Processor")
+        .and_then(|rows| {
+            rows.iter()
+                .try_fold(0u64, |n, r| n.checked_add(r.num("NumberOfCores")?))
+        })
+        .filter(|n| *n > 0)
+        .map_or_else(unknown, |n| format!("{n}코어"));
+    Overview {
+        memory: crate::collect::memory().ok(),
+        cores,
+        version,
+        count,
+        mode,
+        vbs,
+    }
+}
 pub struct Info {
+    pub overview: Option<Overview>,
     pub text: String,
     pub guide: String,
 }
@@ -209,12 +260,14 @@ fn inventory(with_vm: bool) -> Info {
     let hardware = vm::read(with_vm, None);
     let Some(com) = wmi::Com::init() else {
         return Info {
+            overview: None,
             text: "로컬 조회 초기화 실패".into(),
             guide: String::new(),
         };
     };
     let Ok(db) = com.connect(r"ROOT\CIMV2") else {
         return Info {
+            overview: None,
             text: "Windows 관리 정보 조회 실패".into(),
             guide: String::new(),
         };
@@ -225,6 +278,7 @@ fn inventory(with_vm: bool) -> Info {
         text.push_str(&first)
     }
     let sec = inventory::security(&com, &db);
+    let overview = Some(overview(&hardware, &sec, &db));
     let guide = format!(
         "VMware Workstation    {}\n{sec}\n{}\n\nULM은 Windows의 가상화 기능을 거쳐 VM을 실행하는 방식이에요.\nVBS는 Windows의 가상화 기반 보안 기능입니다.\nULM은 조사할 단서이며, 느려졌다는 증거가 아닙니다.\n같은 작업에서 끊김이 반복되는지 먼저 비교해 보세요. VBS는 그대로 두세요.\n\n업그레이드를 검토한다면\n25H2부터 Hyper-V 사용 여부를 보여 주는 기능이 추가됐습니다.\nWindows 호환성과 변경 사항을 공식 출시 문서에서 확인하세요.\n현재 작업을 마친 뒤 백업과 점검 일정을 따로 잡으세요. 자동 설치는 하지 않습니다.\n\n공식 자료    VMware Workstation & Fusion 26H1\nhttps://blogs.vmware.com/cloud-foundation/2026/05/14/announcing-vmware-workstation-and-fusion-26h1/",
         hardware.lines().next().unwrap_or("미확인"),
@@ -253,7 +307,11 @@ fn inventory(with_vm: bool) -> Info {
         ));
     }
     text.push_str("조회 완료 · 각 항목은 수집 시각이 다를 수 있습니다.");
-    Info { text, guide }
+    Info {
+        text,
+        guide,
+        overview,
+    }
 }
 
 fn scheduling(pair: &str) -> Option<String> {

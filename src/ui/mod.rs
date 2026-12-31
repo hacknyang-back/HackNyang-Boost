@@ -19,7 +19,9 @@ use windows_sys::{
     },
     w,
 };
+mod layout;
 mod paint;
+const MORE: i32 = 117;
 const START: i32 = 101;
 const STOP: i32 = 102;
 const WHY: i32 = 103;
@@ -91,6 +93,9 @@ enum Page {
 struct State {
     page: Page,
     quick: Option<crate::collect::Quick>,
+
+    overview: Option<crate::host::Overview>,
+    expanded: bool,
     health: Option<(&'static str, &'static str)>,
     review: Option<hacknyang_boost::session::Review>,
     action_text: String,
@@ -147,6 +152,7 @@ impl State {
                 KillTimer(w, 4);
                 KillTimer(w, 5);
             }
+
             self.health = None;
             self.quick = None;
         }
@@ -155,15 +161,26 @@ impl State {
             caption(child(w, EDIT), "");
         }
         unsafe {
-            for i in START..=APPROVE {
+            for i in START..=MORE {
                 ShowWindow(child(w, i), SW_HIDE);
             }
             let focus = match page {
+                Page::Host if self.overview.is_some() && !self.expanded => {
+                    caption(
+                        child(w, BACK),
+                        if self.report.is_some() {
+                            "판단 근거로"
+                        } else {
+                            "처음으로"
+                        },
+                    );
+                    caption(child(w, MORE), "앱과 장치 전체 보기");
+                    layout::place_controls(w, page);
+                    BACK
+                }
                 Page::Home => {
-                    caption(child(w, START), "지금 느려요");
-                    place(w, START, 115, 319, 272, 57);
-                    place(w, HOST, 402, 319, 236, 57);
-                    place(w, POWER, 248, 404, 256, 44);
+                    caption(child(w, START), "1분 측정 시작");
+                    layout::place_controls(w, page);
                     if self.quick.is_none() {
                         self.quick = Some(crate::collect::Quick::start());
                         SetTimer(w, 4, 1050, None);
@@ -171,20 +188,20 @@ impl State {
                     START
                 }
                 Page::Active => {
-                    place(w, MARK, 149, 395, 289, 57);
-                    place(w, STOP, 450, 395, 153, 57);
+                    layout::place_controls(w, page);
                     EnableWindow(
                         child(w, MARK),
-                        i32::from(self.started.is_some() && !self.stopping),
+                        i32::from(self.started.is_some() && self.remaining > 0 && !self.stopping),
                     );
-                    if self.started.is_some() { MARK } else { STOP }
+                    if self.started.is_some() && self.remaining > 0 && !self.stopping {
+                        MARK
+                    } else {
+                        STOP
+                    }
                 }
                 Page::Result => {
                     caption(child(w, START), "다시 측정");
-                    place(w, SAVE, 478, 231, 222, 58);
-                    for (i, id) in [WHY, TRACE, PREVIEW, START].iter().enumerate() {
-                        place(w, *id, 30 + i as i32 * 176, 482, 164, 47)
-                    }
+                    layout::place_controls(w, page);
                     WHY
                 }
                 Page::Why
@@ -220,7 +237,7 @@ impl State {
                     self.font = font;
                     caption(edit, &text.replace('\n', "\r\n"));
                     SendMessageW(edit, EM_SETSEL, 0, 0);
-                    place(w, EDIT, 30, 103, 692, 330);
+                    place(w, EDIT, 45, 137, 662, 282);
                     caption(
                         child(w, BACK),
                         if page == Page::Guide {
@@ -237,14 +254,17 @@ impl State {
                             "결과로 돌아가기"
                         },
                     );
-                    place(w, BACK, 30, 482, 156, 47);
+                    place(w, BACK, 45, 482, 156, 47);
                     EnableWindow(child(w, BACK), 1);
+                    if page == Page::Host && self.expanded {
+                        caption(child(w, BACK), "상세 요약으로");
+                    }
                     if page == Page::Host && self.query.is_none() && !self.guide.is_empty() {
-                        place(w, GUIDE, 435, 482, 287, 47);
+                        place(w, GUIDE, 420, 482, 287, 47);
                     }
                     if page == Page::Power {
-                        place(w, APPLY, 282, 482, 208, 47);
-                        place(w, RESTORE, 500, 482, 222, 47);
+                        place(w, APPLY, 267, 482, 208, 47);
+                        place(w, RESTORE, 485, 482, 222, 47);
                         EnableWindow(
                             child(w, APPLY),
                             i32::from(self.review.as_ref().is_some_and(|r| r.can_apply)),
@@ -266,11 +286,11 @@ impl State {
                         place(w, APPROVE, 218, 482, 218, 47);
                     }
                     if page == Page::Why {
-                        place(w, COMPARE, 294, 482, 210, 47);
-                        place(w, HOST, 516, 482, 206, 47);
+                        place(w, COMPARE, 279, 482, 210, 47);
+                        place(w, HOST, 501, 482, 206, 47);
                     }
                     if page == Page::Preview {
-                        place(w, SAVE, 516, 482, 206, 47);
+                        place(w, SAVE, 501, 482, 206, 47);
                     }
                     BACK
                 }
@@ -304,6 +324,14 @@ impl State {
         match (self.page, id) {
             (Page::Home, POWER) => self.review(w, ""),
             (Page::Power, BACK | 2) => self.show(w, Page::Home),
+            (Page::Host, MORE) if self.overview.is_some() => {
+                self.expanded = true;
+                self.show(w, Page::Host);
+            }
+            (Page::Host, BACK | 2) if self.expanded => {
+                self.expanded = false;
+                self.show(w, Page::Host);
+            }
             (Page::Host, GUIDE) if self.query.is_none() => self.show(w, Page::Guide),
             (Page::Guide, BACK | 2) => self.show(w, Page::Host),
             (Page::Power, APPLY | RESTORE) => {
@@ -345,6 +373,8 @@ impl State {
                     return;
                 }
                 self.guide.clear();
+                self.expanded = false;
+                self.overview = None;
                 self.host = "Windows와 연결된 장치를 확인하고 있습니다. 잠시 기다려 주세요.".into();
                 let (tx, rx) = mpsc::sync_channel(1);
                 self.query = Some(rx);
@@ -456,6 +486,7 @@ impl State {
             unsafe {
                 KillTimer(w, 5);
             }
+
             self.health = None;
             if self.page == Page::Home {
                 self.quick = Some(crate::collect::Quick::start());
@@ -469,6 +500,7 @@ impl State {
             if let Some(rx) = &self.query {
                 self.host = match rx.try_recv() {
                     Ok(s) => {
+                        self.overview = s.overview;
                         self.guide = s.guide;
                         s.text
                     }
@@ -568,7 +600,7 @@ impl State {
 fn controls(w: HWND) {
     unsafe {
         for (i, title) in [
-            "지금 느려요",
+            "1분 측정 시작",
             "중단",
             "판단 근거",
             "전체 기록",
@@ -584,6 +616,7 @@ fn controls(w: HWND) {
             "고성능 적용 검토",
             "원래대로 복구",
             "한 건 승인",
+            "앱과 장치 전체 보기",
         ]
         .iter()
         .enumerate()
@@ -627,7 +660,15 @@ fn resize(w: HWND, x: i32, y: i32, dpi: u32) {
             MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
             &mut mi,
         );
-        let r = mi.rcWork;
+        let mut r = mi.rcWork;
+        if let Some(small) = paint::test_screen() {
+            r = RECT {
+                left: 0,
+                top: 0,
+                right: if small { 1366 } else { 1920 },
+                bottom: if small { 728 } else { 1200 },
+            };
+        }
         let mut border = RECT::default();
         AdjustWindowRectExForDpi(&mut border, STYLE, 0, 0, dpi);
         let bx = border.right - border.left;
@@ -662,6 +703,37 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     unsafe {
         match msg {
             WM_ERASEBKGND => 1,
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT if lp as HWND == child(w, EDIT) => {
+                paint::edit_colors(wp as HDC)
+            }
+            WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+                paint::init_theme(0);
+                RedrawWindow(w, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+                DefWindowProcW(w, msg, wp, lp)
+            }
+            // 시험 실행에서만 앱의 배율과 색을 바꾼다. Windows 설정에는 쓰지 않는다.
+            0x8051
+                if std::env::var_os("BOOST_LAYOUT_TEST").is_some()
+                    && matches!(wp,1..=3|11..=13)
+                    && matches!(lp, 96 | 120 | 144 | 192) =>
+            {
+                paint::init_theme(wp);
+                resize(w, 0, 0, lp as u32);
+                STATE.with(|s| {
+                    if let Ok(mut a) = s.try_borrow_mut() {
+                        let p = a.page;
+                        a.show(w, p);
+                    }
+                });
+                RedrawWindow(
+                    w,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+                1
+            }
+            0x8052 => paint::overflow() as isize,
             WM_DEVICECHANGE | WM_POWERBROADCAST
                 if (msg == WM_DEVICECHANGE && matches!(wp, 7 | 0x8000 | 0x8004))
                     || (msg == WM_POWERBROADCAST && matches!(wp, 4 | 7 | 18)) =>
@@ -734,6 +806,7 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
 }
 pub fn run() {
     unsafe {
+        paint::init_theme(0);
         let module = GetModuleHandleW(null());
         let class = w!("HackNyangBoostLocal");
         let wc = WNDCLASSW {
@@ -782,11 +855,12 @@ pub fn run() {
                     || GetParent(msg.hwnd) != w
                     || IsWindowVisible(msg.hwnd) == 0
                     || IsWindowEnabled(msg.hwnd) == 0
-                    || (id >= APPLY && (GetFocus() != msg.hwnd || GetActiveWindow() != w))
+                    || ((APPLY..=APPROVE).contains(&id)
+                        && (GetFocus() != msg.hwnd || GetActiveWindow() != w))
                 {
                     continue;
                 }
-                if (START..EDIT).contains(&id) || (HOST..=APPROVE).contains(&id) {
+                if (START..EDIT).contains(&id) || (HOST..=MORE).contains(&id) {
                     SendMessageW(w, WM_COMMAND, id as usize, 0);
                     continue;
                 }

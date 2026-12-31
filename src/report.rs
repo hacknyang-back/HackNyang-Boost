@@ -4,7 +4,6 @@ use std::{collections::BTreeMap, fmt::Write};
 pub struct Report {
     pub run: Run,
     pub verdict: Verdict,
-    #[cfg(test)]
     pub stats: [(String, String); 4],
     pub details: String,
     pub shared: String,
@@ -404,7 +403,6 @@ impl Report {
         Self {
             run,
             verdict,
-            #[cfg(test)]
             stats,
             details,
             shared,

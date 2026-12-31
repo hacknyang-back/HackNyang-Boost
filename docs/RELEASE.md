@@ -1,14 +1,12 @@
-## 부스트냥 v0.1.0-preview.3
+## 부스트냥 v0.1.0-preview.4
 
-Windows 11 x64에서 컴퓨터가 끊기는 순간을 살펴보는 공개 시험판입니다. **설정 변경 기능은 잠겨 있으며 실제 PC에 적용해 본 적이 없습니다.** 이 앱은 속도 향상을 약속하지 않습니다.
+Windows 11 x64에서 1분 동안 컴퓨터가 느려진 순간을 살펴보는 시험판입니다. **설정 변경과 복구는 잠겨 있습니다. 실제 PC에 설정 변경 기능을 적용해 본 적이 없습니다.** 속도 향상을 약속하지 않습니다.
 
-- 첫 화면에서 CPU와 메모리를 빠르게 확인합니다.
-- 60초 동안 끊기는 순간을 표시하고 비슷한 작업 구간과 비교합니다.
-- VMware 실행 방식과 메모리 할당량을 쉽게 설명합니다.
-- 결과를 이름과 경로가 없는 텍스트 파일 한 개로 저장합니다.
+- 첫 화면에서 **1분 측정 시작**을 누르세요. 작업하다 끊기면 **방금 끊겼어요**를 누르세요.
+- 넓어진 그래프에서 표시한 시각과 그 전후의 CPU 사용률을 살펴보세요. 측정이 빠진 구간은 비교에서 제외합니다.
+- 상세 진단의 첫 화면은 요약입니다. 기존 목록은 **앱과 장치 전체 보기**에서 열 수 있습니다.
+- 이전 공개판보다 EXE와 ZIP이 조금 커졌습니다. 같은 시험 PC에서 상세 진단 중 본체와 보조 프로그램을 합친 최대 상주 메모리는 약 55 MiB에서 44 MiB로 줄었습니다. PC와 실행 중인 작업에 따라 달라집니다.
 
-**Assets**에서 `HackNyangBoost-0.1.0-preview.3-x64-portable.zip`과 `SHA256SUMS.txt`를 받으세요. 압축을 풀고 HackNyangBoost.exe를 일반 권한으로 실행하세요. 런타임이 포함돼 있습니다.
+**Assets**에서 `HackNyangBoost-0.1.0-preview.4-x64-portable.zip`과 `SHA256SUMS.txt`를 받으세요. ZIP을 새 폴더에 풀고 `HackNyangBoost.exe`를 일반 권한으로 실행하세요. 필요한 런타임이 포함돼 있습니다.
 
-디지털 서명이 없는 시험판이라 Windows에서 경고할 수 있습니다. [사용법과 해시 확인 방법](https://github.com/hacknyang-back/HackNyang-Boost/blob/v0.1.0-preview.3/README.md)을 읽어 주세요. 보안 기능을 끄지 마세요.
-
-[개발과 측정 기록](https://github.com/hacknyang-back/HackNyang-Boost/blob/v0.1.0-preview.3/DEV_LOG.md) · [다음 계획](https://github.com/hacknyang-back/HackNyang-Boost/blob/v0.1.0-preview.3/ROADMAP.md)
+디지털 서명이 없어 Windows에서 경고할 수 있습니다. 보안 기능을 끄지 마세요. [사용법과 해시 확인 방법](https://github.com/hacknyang-back/HackNyang-Boost/blob/v0.1.0-preview.4/README.md) · [개발과 측정 기록](https://github.com/hacknyang-back/HackNyang-Boost/blob/v0.1.0-preview.4/DEV_LOG.md) · [다음 계획](https://github.com/hacknyang-back/HackNyang-Boost/blob/v0.1.0-preview.4/ROADMAP.md)

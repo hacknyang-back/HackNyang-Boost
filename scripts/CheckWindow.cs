@@ -94,8 +94,61 @@ class CheckWindow {
  }
  return count;
  }
+ static bool design;
+ static void Board(string page,int[] ids){
+ p.Refresh();Note(page+" 상주 MiB "+(p.WorkingSet64/1048576.0).ToString("F2")+" 전용 "+(privateWs.NextValue()/1048576.0).ToString("F2"));
+ foreach(int t in new[]{1,2,3,11,12,13}){
+ foreach(int dpi in new[]{96,120,144,192}){
+ if(SendMessage(w,0x8051,(IntPtr)t,(IntPtr)dpi)!= (IntPtr)1)throw new Exception("모의 조건 처리 실패");
+ Rectangle rect;GetClientRect(w,out rect);
+ if(t>10&&(rect.Height>728||rect.Width>1366))throw new Exception("작업 영역 초과");
+ foreach(var id in ids){
+ var h=GetDlgItem(w,id);Rectangle bounds;
+ if(!IsWindowVisible(h)||!GetWindowRect(h,out bounds))throw new Exception("컨트롤 누락 "+id);
+ var pt=new Point(bounds.X,bounds.Y);
+ ScreenToClient(w,ref pt);
+ if(pt.X<0||pt.Y<0||pt.X+bounds.Width-bounds.X>rect.Width||pt.Y+bounds.Height-bounds.Y>rect.Height)throw new Exception("컨트롤 잘림 "+id);
+ }
+ var file=page+"-"+t+"-"+dpi;
+ if(t==1&&dpi==96)file=page;
+ Snap(file);
+ int clipped=SendMessage(w,0x8052,IntPtr.Zero,IntPtr.Zero).ToInt32();
+ if(clipped!=0)throw new Exception("글자 확인 "+file+" 누적 "+clipped);
+ }
+ }
+ SendMessage(w,0x8051,(IntPtr)1,(IntPtr)96);
+ Note(page+" 24조건 확인");
+ }
+ [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rectangle r);
+ [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h,ref Point pt);
+ static void Design(){
+ Thread.Sleep(1400);Measure("유휴",8,i=>{});
+ Board("01-home",new[]{101,110,113});
+ PostEnter(101);WaitFor(108,10000);Thread.Sleep(2600);
+ PostEnter(108);Thread.Sleep(6000);PostEnter(108);Thread.Sleep(6500);
+ Board("02-active",new[]{102,108});
+ Measure("측정 중간",30,i=>{});
+ WaitFor(103,55000);
+ Board("03-result",new[]{107,101,103,104,105});
+ Click(103);Board("05-reason",new[]{106,109,111,110});Click(110);WaitFor(117,60000);
+ Board("04-detail",new[]{106,112,117});
+ PostEnter(117);WaitFor(109,2000);
+ if(!Text().Contains("조회 완료"))throw new Exception("상세 본문 실패");
+ Click(106);Click(112);
+ if(!Text().Contains("ULM"))throw new Exception("안내 누락");
+ Board("06-guide",new[]{106,109});
+ Click(106);Click(106);Click(111);Board("07-compare",new[]{106,109});
+ Click(106);Click(104);WaitFor(109,2000);
+ if(!Text().Contains("앱 CPU 상위"))throw new Exception("초 단위 기록 누락");
+ Click(106);Click(105);Board("08-share",new[]{106,109,107});
+ if(!Text().Contains("Monitor Mode"))throw new Exception("공유 누락");
+ Click(106);Click(101);WaitFor(108,8000);Click(102);WaitFor(101,6000);Click(113);
+ if(IsWindowEnabled(GetDlgItem(w,114))||IsWindowEnabled(GetDlgItem(w,115))||!Text().Contains("잠겨"))throw new Exception("잠금 실패");
+ Board("09-locked",new[]{106,109,114,115});
+ Note("기능 이동과 잠금 확인");
+ }
  static void Snap(string name,uint flags=3){
- Thread.Sleep(200);
+ Thread.Sleep(design?55:200);
  Rectangle r;GetClientRect(w,out r);
  using(var bmp=new Bitmap(r.Width,r.Height))
  using(var g=Graphics.FromImage(bmp)){
@@ -114,9 +167,9 @@ class CheckWindow {
  for(int n=0;n<=100;n++){
  if(n>0){
  for(int k=0;k<2;k++){Click(101);WaitFor(108,10000);Click(102);WaitFor(101,10000);}
- Click(110);WaitFor(112,60000);
+ Click(110);WaitFor(112,60000);Click(117);
  if(!Text().Contains("조회 완료"))throw new Exception("상세 실패");
- Click(106);WaitFor(101,5000);
+ Click(106);Click(106);WaitFor(101,5000);
  }
  Thread.Sleep(150);p.Refresh();
  var line=String.Format("{0},{1:F3},{2:F3},{3:F3},{4},{5},{6},{7}",n,p.PrivateMemorySize64/1048576.0,p.WorkingSet64/1048576.0,privateWs.NextValue()/1048576.0,p.HandleCount,GetGuiResources(p.Handle,0),GetGuiResources(p.Handle,1),p.Threads.Count);
@@ -148,6 +201,7 @@ class CheckWindow {
  static PerformanceCounter privateWs;
  static void Start(string exe){
  var si=new ProcessStartInfo(exe){UseShellExecute=false};
+ if(design)si.EnvironmentVariables["BOOST_LAYOUT_TEST"]="1";
  var sw=Stopwatch.StartNew();
  p=Process.Start(si);
  if(!p.WaitForInputIdle(5000))throw new Exception("창 응답 지연");
@@ -232,13 +286,14 @@ class CheckWindow {
  using(log=new StreamWriter(Path.Combine(output,"run.txt"),false,Encoding.UTF8)){
  try{
  Note(DateTime.UtcNow.ToString("o")+"  논리 CPU "+Environment.ProcessorCount);
- Start(exe);
- if(args[2]=="cycles"){
+ design=args[2]=="design";Start(exe);
+ if(design){Design();}
+ else if(args[2]=="cycles"){
  Stress();
  }else if(args[2]=="earlyback"){
- Click(110);Click(106);WaitFor(101,3000);Click(110);WaitFor(112,60000);
+ Click(110);Click(106);WaitFor(101,3000);Click(110);WaitFor(112,60000);Click(117);
  if(!Text().Contains("조회 완료"))throw new Exception("상세 재진입 실패");
- Click(106);Click(101);WaitFor(108,10000);ShowWindow(w,6);
+ Click(106);Click(106);Click(101);WaitFor(108,10000);ShowWindow(w,6);
  Thread.Sleep(500);ShowWindow(w,9);WaitFor(108,3000);
  Note("조회 중 돌아가기, 상세 재진입과 측정 중 최소화·복원 확인");
  }else if(args[2]=="signals"){
@@ -274,9 +329,9 @@ class CheckWindow {
  if(sw.Elapsed.TotalSeconds>50)throw new Exception("상세 조회 시간 초과");
  p.Refresh();peak=Math.Max(peak,p.WorkingSet64);tree=Math.Max(tree,TreeMemory());Thread.Sleep(100);
  }
- var detail=Text();
+ Snap("host");Click(117);var detail=Text();
  if(!detail.Contains("조회 완료"))throw new Exception("상세 조회 실패");
- Snap("host");
+ // 앱 이름이 보이는 본문을 캡처하지 않는다.
  foreach(var entry in peaks)Note("개별 최대 상주 MiB "+entry.Key+" "+(entry.Value/1048576.0).ToString("F2"));
  Note("본체와 자식 프로세스 합산 최대 상주 MiB "+tree/1048576.0);Note("상세 조회 ms "+sw.ElapsedMilliseconds+"  본체 상주 최대 MiB "+peak/1048576.0);
  var safeIndex=detail.IndexOf("■ Windows 메모리");
@@ -284,7 +339,7 @@ class CheckWindow {
  Note(detail.Substring(safeIndex).Split(new[]{"■ 시작 앱"},StringSplitOptions.None)[0]);
  Click(112);Snap("guide");
  if(!Text().Contains("ULM")||!Text().Contains("VBS"))throw new Exception("VMware 설명 실패");
- Click(106);Click(106);WaitFor(101,5000);
+ Click(106);Click(106);Click(106);WaitFor(101,5000);
  }else if(args[2]=="keys"||args[2]=="minimized"){
  if(args[2]=="minimized"){
  ShowWindow(w,6);

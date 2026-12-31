@@ -27,7 +27,7 @@ pub fn utc() -> String {
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
     )
 }
-fn memory() -> Reading<Memory> {
+pub(crate) fn memory() -> Reading<Memory> {
     let mut p = PERFORMANCE_INFORMATION::default();
     if unsafe { K32GetPerformanceInfo(&mut p, size_of_val(&p) as u32) } == 0 {
         return Err(last_error());
