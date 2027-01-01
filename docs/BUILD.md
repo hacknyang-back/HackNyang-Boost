@@ -18,28 +18,45 @@ cargo test --locked --features isolated
 cargo build --locked --release --features isolated --target-dir target\practice
 ```
 
-## 실제 창 검증
+## 실제 창 검증 · v0.2.0-dev.1
 
-Windows PowerShell 5.1에서 위 빌드가 끝난 뒤 실행합니다. 기존 부스트냥 창을 사용하지 않고 검증기가 새로 연 창만 시험합니다. 시험용 EXE 옆에 저장 파일이 생길 수 있습니다. 생성한 원본과 화면 캡처는 커밋하지 마세요.
+C 드라이브에 있는 격리 작업본에서 Windows PowerShell 5.1을 일반 권한으로 엽니다. 각 명령의 종료 코드를 확인하고 실패하면 해당 결과는 제외합니다. `Desk`가 시험마다 별도 데스크톱을 만들어 그 안에서 생성한 창에만 메시지를 보냅니다. 사용자 데스크톱으로 전환하지 않습니다. 결과 경로는 실행마다 새로 지정하세요. 저장 시험은 해당 빌드 옆에도 요약 한 건을 남깁니다. 시험 로그와 화면은 로컬에서만 확인하세요.
 
 ```powershell
-New-Item -ItemType Directory -Force .\evidence | Out-Null
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /out:evidence\check.exe /platform:x64 /r:System.Drawing.dll scripts\CheckWindow.cs
-$exe = ".\target\release\HackNyangBoost.exe"
-.\evidence\check.exe evidence\lock $exe locked
-.\evidence\check.exe evidence\keyboard $exe keys
-.\evidence\check.exe evidence\background $exe minimized
-.\evidence\check.exe evidence\host $exe host
-.\evidence\check.exe evidence\earlyback $exe earlyback
-.\evidence\check.exe evidence\signals $exe signals
-.\evidence\check.exe evidence\design $exe design
-.\evidence\check.exe evidence\marked $exe marks
-.\evidence\check.exe evidence\plain $exe none
-.\evidence\check.exe evidence\practice .\target\practice\release\HackNyangBoost.exe isolated
+New-Item -ItemType Directory -Force .\evidence\tmp | Out-Null
+$env:TEMP = $env:TMP = (Resolve-Path .\evidence\tmp).Path
+$env:CARGO_BUILD_JOBS = '1'
+$csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+foreach ($src in 'CheckWindow','Desk','Workload','Quarantine','CompilePair') {
+    $name = @{CheckWindow='check'}[$src]
+    if (!$name) { $name = $src }
+    & $csc /nologo /codepage:65001 /platform:x64 /r:System.Drawing.dll /r:System.Windows.Forms.dll "/out:evidence\$name.exe" "scripts\$src.cs"
+    if ($LASTEXITCODE) { throw $src }
+}
 rustc --edition 2024 scripts\compare.rs -o evidence\compare.exe
-.\evidence\compare.exe evidence\marked
+if ($LASTEXITCODE) { throw 'compare' }
+$exe = '.\target\release\HackNyangBoost.exe'
+foreach ($mode in 'starts','locked','keys','minimized','quick','host','earlyback','pages','scan','signals','design','marks','none','three') {
+    .\evidence\desk.exe evidence\check.exe "evidence\run-$mode" $exe $mode
+    if ($LASTEXITCODE) { throw $mode }
+}
+.\evidence\compare.exe evidence\run-marks
+if ($LASTEXITCODE) { throw 'counter comparison' }
+.\evidence\desk.exe evidence\check.exe evidence\run-practice .\target\practice\release\HackNyangBoost.exe isolated
+if ($LASTEXITCODE) { throw 'practice' }
 ```
 
-signals는 시험 창에만 모의 전원·장치 알림을 보냅니다. design은 창 안에서만 밝기, 고대비, 작업 영역과 배율을 바꿔 화면에 들어가는지 확인합니다. 실제 Windows 설정을 바꾸지 않습니다. 각 시험은 한 번에 하나씩 실행하세요.
+- 영문 Windows 성능 카운터가 필요합니다. 평균과 지연을 같은 구간에서 대조하세요. 디스크는 양쪽 유효 구간에서만 요청량으로 가중합니다. 물리 연결을 하나로 특정할 수 없으면 송수신을 대조하지 않습니다.
+- `signals`는 자체 창의 장치 변경·절전 복귀 메시지만 모의합니다. `design`은 1366×768, 1920×1080에서 작업 표시줄 40px을 뺀 작업 영역, 6개 배율과 3개 테마를 창 안에서 모의합니다. 실물 디스플레이 검증과 구분합니다.
+- 10만 개 빈 파일 분석은 `scale-probe`로 256개 확인 후 `scale`로 실행합니다. 전용 시험기 옆에 생성한 고유 하위 폴더에서만 동작합니다. C 로컬 NTFS와 1 GiB 메타데이터 예산을 확인합니다. 생성 시 볼륨·ID·크기·시각·링크 수를 메모리에 보관하고 회수 직전에 동일 개체인지 확인합니다. 중단으로 소유권 증거가 없어진 파일을 일괄 제거하지 마세요.
+- 위 반복문에서 별도로 `cycles`는 VM 조회를 제외한 100회 순환, `soak`은 같은 프로세스에서 30분 관찰 두 번, `large`는 자체 생성 빈 파일 1만 개입니다. 실제 측정 중 다른 빌드나 부하 실험을 겹치지 마세요.
+- `cargo test --locked --offline --features authorized-t01 --target-dir target\source-check -- --test-threads=2`는 모의 어댑터와 승인 거부 회귀 전용입니다. 실제 변경용 실행 파일을 만들지 않습니다. 두 기능을 한 번에 켜지 않습니다.
 
-위 실측 검증기는 해당 Windows 환경에서 영문 성능 카운터를 사용할 수 있어야 합니다. 네트워크 대조는 인터페이스를 하나만 식별할 때 수행합니다. 실측과 모의 시험을 구분하고 승인되지 않은 실제 설정 변경은 하지 마세요.
+## 성능과 격리 시험
+
+AC 전원, C 여유 10 GiB 이상, 추가 일감 예상량 3배 이상, 가용 RAM 3 GiB 이상, 커밋 85% 이하, CPU 75% 이하를 먼저 확인합니다. 실제 작업이 바쁘면 합성 부하는 중지합니다. 한 번에 한 시험만 실행합니다. 기존 작업본과 배포 폴더를 시험 대상으로 넣지 마세요.
+
+- `evidence\desk.exe evidence\workload.exe M0`로 대조합니다. M4는 10회 연산, M4long은 60회 연산이며 동시 시작과 15ms 간격을 교차합니다. 1·3·5·6개 실행 단위의 동시 계산은 2개로 제한합니다.
+- 창 검증기의 M1에는 기준판, M2와 M3에는 개발판 EXE를 지정합니다. M3은 1천 개 합성 파일의 분석 도중 정밀 측정을 시작합니다. `paired`는 대조와 개발판 측정을 A/B/A′, B/A/B′ 순으로 교차합니다. `node scripts/results.js`로 각 세트 한 벌의 건수, 결과 해시와 응답을 확인합니다. 중복 데이터는 같은 검증에 섞지 않습니다.
+- `evidence\CompilePair.exe`는 두 라이브러리와 검증 프로그램만 포함한 임시 Rust 작업공간을 새로 만들고 오프라인에서 독립 빌드합니다. x64 Job Object에 빌드 트리 커밋 256 MiB 상한을 적용합니다.
+- `evidence\Quarantine.exe`는 경로 인수를 받지 않습니다. `--refusal-test`는 메타데이터를 변경하지 않고 여유 0·승인 재사용·세대 변경 거부를 검증합니다. 별도 모드 `--crash-test`는 자체 생성한 자식을 보류 직후 종료하고 감독 프로세스가 개체와 해시를 다시 확인한 뒤 복원합니다. 시험 도구가 같은 볼륨에 직접 만든 고정 크기 파일에 한해 이동·복구와 별도 제거를 검증합니다. 실패 증거는 자동으로 정리하지 않습니다.
