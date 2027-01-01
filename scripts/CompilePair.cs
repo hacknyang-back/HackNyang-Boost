@@ -20,7 +20,8 @@ class CompilePair {
  [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr h,IntPtr p);
  [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr p,uint code);
  [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr h);
- static int Run(string app,string args,string dir){
+ public static long[] Stats;public static double Peak;
+ public static int Run(string app,string args,string dir){
  var job=CreateJobObject(IntPtr.Zero,null);
  if(job==IntPtr.Zero)return -1;
  try{
@@ -35,7 +36,11 @@ class CompilePair {
  if(!AssignProcessToJobObject(job,h.process)){TerminateProcess(h.process,5);return -4;}
  if(ResumeThread(h.thread)==0xffffffff||WaitForSingleObject(h.process,30000)!=0)return -5;
  if(!QueryInformationJobObject(job,9,buf,buf.Length,IntPtr.Zero))return -6;
- Console.Write("peakMiB={0:F2} ",BitConverter.ToInt64(buf,136)/1048576.0);
+ Peak=BitConverter.ToInt64(buf,136)/1048576.0;
+ Console.Write("peakMiB={0:F2} ",Peak);
+ var metrics=new byte[96];
+ if(!QueryInformationJobObject(job,8,metrics,metrics.Length,IntPtr.Zero))return -8;
+ Stats=new long[12];Buffer.BlockCopy(metrics,0,Stats,0,96);
  int code;return GetExitCodeProcess(h.process,out code)?code:-7;
  }finally{CloseHandle(h.thread);CloseHandle(h.process);}
  }finally{CloseHandle(job);}

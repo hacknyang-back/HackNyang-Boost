@@ -306,6 +306,60 @@ class CheckWindow {
  Note("측정 중단 후 검사 완료");
  }finally{foreach(var f in files)f.Dispose();}
  }
+
+ static void PairScan(string exe){
+ var baseExe=Path.GetFullPath(@"target\dev2\HackNyangBoost.exe");
+ using(var hash=System.Security.Cryptography.SHA256.Create())
+ using(var file=File.OpenRead(baseExe))
+ if(BitConverter.ToString(hash.ComputeHash(file)).Replace("-","")!="26D6C7BBCCE3125CD688AB3BC046462A3351B7153B70A74B9944821C031F453A")throw new Exception("dev2 checksum");
+ if(new DriveInfo("C").AvailableFreeSpace<10737418240L)throw new Exception("budget");
+ var dir=Path.Combine(output,"scope");if(!CreateDirectory(dir,IntPtr.Zero))throw new Exception("new directory");
+ var files=new List<FileStream>();string reference=null;
+ try{
+ for(int i=0;i<4096;i++){
+  var name=Path.Combine(dir,"z"+i);
+  // Close payload writers before enumeration. NTFS directory entries can
+  // still report an old length while a writer is open.
+  if(i%64==0){
+   using(var f=new FileStream(name,FileMode.CreateNew,FileAccess.Write,FileShare.None))f.Write(new byte[8192],0,8192);
+  }else files.Add(new FileStream(name,FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite|FileShare.Delete,4096,FileOptions.DeleteOnClose));
+ }
+ using(var logData=new StreamWriter(new FileStream(Path.Combine(output,"scan.csv"),FileMode.CreateNew))){
+ logData.WriteLine("round,order,condition,ms,cpu_ms,private_ws,read,write,events");
+ for(int r=-1;r<5;r++)for(int k=0;k<3;k++){
+  bool test=(r+k)%2!=0;
+  Start(test?exe:baseExe);
+  Click(118);Click(119);WaitFor(125,3000);
+  SendMessage(GetDlgItem(w,125),12,IntPtr.Zero,dir);
+  Click(120);Thread.Sleep(450);
+  Io first,last;var events=new List<double>();double peak=0;long nextMemory=0;
+  if(!GetProcessIoCounters(p.Handle,out first))throw new Exception("io before");
+  p.Refresh();var cpu=p.TotalProcessorTime;var timer=Stopwatch.StartNew();
+  Click(120);
+  while(!Ready(125)){
+    IntPtr reply;long stamp=Stopwatch.GetTimestamp();
+    if(SendMessageTimeout(w,14,IntPtr.Zero,IntPtr.Zero,2,1000,out reply)==IntPtr.Zero||reply==IntPtr.Zero)throw new Exception("own probe");
+    events.Add((Stopwatch.GetTimestamp()-stamp)*1000.0/Stopwatch.Frequency);
+    if(timer.ElapsedMilliseconds>=nextMemory){
+      peak=Math.Max(peak,privateWs.NextValue()/1048576.0);
+      nextMemory=timer.ElapsedMilliseconds+100;
+    }
+    if(timer.ElapsedMilliseconds>45000||peak>64)throw new Exception("scan limit");
+    Thread.Sleep(10);
+  }
+  timer.Stop();p.Refresh();double used=(p.TotalProcessorTime-cpu).TotalMilliseconds;
+  if(!GetProcessIoCounters(p.Handle,out last))throw new Exception("io after");
+  var text=Text();var sizes=text.Split('\n').First(x=>x.Contains("고유 할당"));
+  Note(text.Split('\n').First(x=>x.Contains("개 파일"))+" "+sizes+" events="+events.Count);
+  if(reference==null)reference=sizes;
+  if(!text.Contains("선택 범위 완료 · 4096개 파일 · 제외·누락 0개")||sizes!=reference||!sizes.Contains("논리 0.50 MiB")||events.Count==0)throw new Exception("scan result");
+  logData.WriteLine("{0},{1},{2},{3:F3},{4:F3},{5:F3},{6},{7},{8}",r,k,test?"B":"A",timer.Elapsed.TotalMilliseconds,used,peak,last.readBytes-first.readBytes,last.writeBytes-first.writeBytes,String.Join(" ",events.Select(x=>x.ToString("F4"))));logData.Flush();
+  Close();Thread.Sleep(150);
+ }
+ Note("scan pair verified "+reference);
+ }
+ }finally{foreach(var f in files)f.Dispose();}
+ }
  static void Paired(string exe){
  for(int trial=0;trial<15;trial++){
  bool measure=((trial/3+trial%3)%2)!=0;
@@ -342,6 +396,9 @@ class CheckWindow {
  Click(120);Click(121);Snap("study");
  Thread.Sleep(10500);
  if(!Text().Contains("직후  +"))throw new Exception("immediate");
+ Click(123);
+ SendMessage(GetDlgItem(w,126),12,IntPtr.Zero,"13 100");Click(124);Click(121);
+ if(!Text().Contains("악화 잔존 후보"))throw new Exception("rollback check");
  Click(106);Click(123);Click(123);Thread.Sleep(3300);
  if(!Text().Contains("공백 0개"))throw new Exception("mark interference "+String.Join(" ",Text().Split('\n').Take(3)));
  Note(Text().Split('\n')[1]);
@@ -435,7 +492,7 @@ class CheckWindow {
  Click(106);Click(112);
  if(!Text().Contains("ULM"))throw new Exception("안내 누락");
  Board("06-guide",new[]{106,109});
- Click(106);Click(106);Click(111);Board("07-compare",new[]{106,109});
+ Click(106);Click(106);Click(111);Board("07-compare",new[]{106,109,119,120,121});Click(119);if(!Text().Contains("평소로 등록"))throw new Exception("personal");Board("16-personal",new[]{106,109,119,120,121});Click(120);if(!Text().Contains("등록하지"))throw new Exception("symptomatic registration");Click(121);
  Click(106);Click(104);WaitFor(109,2000);
  if(!Text().Contains("앱 CPU 상위"))throw new Exception("초 단위 기록 누락");
  Click(106);Click(105);Board("08-share",new[]{106,109,107});
@@ -588,7 +645,7 @@ class CheckWindow {
  }
  static int Main(string[] args){int result=Run(args);return Environment.ExitCode!=0?Environment.ExitCode:result;}
  static int Run(string[] args){
- if(args.Length!=3||!"locked keys minimized host earlyback signals design marks none isolated cycles starts quick three pages soak hour study durability M1 Mdev1 M2 M3 scan large paired storage-edge scale-probe scale".Split(' ').Contains(args[2]))return 2;
+ if(args.Length!=3||!"locked keys minimized host earlyback signals design marks none isolated cycles starts quick three personal pages soak hour study durability M1 Mdev1 M2 M3 scan large paired scan-pair storage-edge scale-probe scale".Split(' ').Contains(args[2]))return 2;
 SetProcessDpiAwarenessContext(new IntPtr(-4));
  Thread.CurrentThread.CurrentCulture=CultureInfo.InvariantCulture;
  output=Path.GetFullPath(args[0]);
@@ -599,6 +656,7 @@ SetProcessDpiAwarenessContext(new IntPtr(-4));
  using(log=new StreamWriter(Path.Combine(output,"run.txt"),false,Encoding.UTF8)){
  try{
  Note(DateTime.UtcNow.ToString("o")+"  논리 CPU "+Environment.ProcessorCount);
+ if(args[2]=="scan-pair"){PairScan(exe);return 0;}
  if(args[2]=="paired"){Paired(exe);return 0;}
  argsCycles=args[2]=="cycles";design=args[2]=="design";Start(exe);
  if(args[2]=="storage-edge"){StorageEdge();}
@@ -685,6 +743,21 @@ SetProcessDpiAwarenessContext(new IntPtr(-4));
  PostMessage(GetDlgItem(w,108),256,(IntPtr)9,IntPtr.Zero);
  PostMessage(GetDlgItem(w,108),256,(IntPtr)27,IntPtr.Zero);
  WaitFor(101,6000);Note("Enter 시작·표시와 Esc 중단 확인");
+ }else if(args[2]=="personal"){
+ for(int round=1;round<=4;round++){
+ Click(101);WaitFor(108,10000);Thread.Sleep(59000);WaitFor(103,15000);Click(103);Click(111);
+ if(round<4){
+ Click(120);Note(Text());
+ if(!Text().Contains("등록했어요"))throw new Exception("not eligible");
+ Click(120);if(!Text().Contains("이미 등록"))throw new Exception("duplicate");
+ }else{
+ Click(119);Note(Text());
+ if(!Text().Contains("비교 대상 3회")||!Text().Contains("CPU 평균 %"))throw new Exception("unmatched sessions");
+ Snap("range");Click(119);if(!Text().Contains("유효 60개"))throw new Exception("range back");Click(121);
+ if(!Text().Contains("비교 대상 0회")||Text().Contains("CPU 평균 %"))throw new Exception("clear reference");
+ }
+ Click(106);
+ }
  }else if(args[2]=="three"){
  for(int round=1;round<=3;round++){
  Click(101);WaitFor(108,10000);Thread.Sleep(59000);
@@ -693,6 +766,7 @@ SetProcessDpiAwarenessContext(new IntPtr(-4));
  if(!details.Contains(round+"회   ") || details.Split(new[]{"유효 60개"},StringSplitOptions.None).Length!=round+1)throw new Exception("회차 수 또는 표본 누락");
  if((round==3)!=details.Contains("효과 판정 보류"))throw new Exception("비교 조건 확인 필요");
  Note(details);Snap("compare"+round);
+ if(round<3){Click(120);Note(Text().Split('\n')[0]);}
  if(round==3){
  var field=GetDlgItem(w,109);
  var lines=SendMessage(field,0xBA,IntPtr.Zero,IntPtr.Zero).ToInt32();
