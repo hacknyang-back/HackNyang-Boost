@@ -125,7 +125,7 @@ class CheckWindow {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h,int m,IntPtr wp,string value);
  static void NewPages(){
  Click(118);WaitFor(119,2000);
- if(design)Board("10-work",new[]{106,119,120,121,122});
+ if(design)Board("10-work",new[]{106,119,120,121,122,123});
  Click(120);Click(120);
  if(!Text().Contains("★ 지금 필요"))throw new Exception("그룹 선택");
  SendMessage(GetDlgItem(w,126),12,IntPtr.Zero,"TEST-별칭");Click(124);
@@ -138,12 +138,14 @@ class CheckWindow {
  using(var f=new FileStream(Path.Combine(dir,"한글.bin"),FileMode.CreateNew,FileAccess.Write)){f.Write(new byte[8192],0,8192);}
  if(SendMessage(GetDlgItem(w,125),12,IntPtr.Zero,dir)==IntPtr.Zero)throw new Exception("경로 입력 실패");Thread.Sleep(400);Click(120);Thread.Sleep(450);Click(120);
  Thread.Sleep(700);WaitFor(125,5000);if(!Text().Contains("1개 파일")||!Text().Contains("삭제 0건"))throw new Exception("정리 계획 "+Text().Replace(dir,"(시험 폴더)"));
- Click(106);Thread.Sleep(400);Click(121);WaitFor(124,3000);Click(124);
+ Click(106);Thread.Sleep(400);Click(121);WaitFor(124,3000);
+ if(design){Board("14-watch",new[]{106,119,120,121,122,123,124});Click(122);Board("15-study",new[]{106,119,120,121,126,124});Click(106);}
+ Click(124);
  if(design)Board("13-next",new[]{106,119,120,121,122});
  Thread.Sleep(500);Click(122);Thread.Sleep(450);Click(123);Click(121);Thread.Sleep(450);Click(124);
  if(!Text().Contains("끊김 1회"))throw new Exception("완료 표시");
  Click(106);var sample=Stopwatch.StartNew();
- while(!Text().Contains("수집 ")){if(sample.ElapsedMilliseconds>15000)throw new Exception("관찰 표본 "+Text().Split('\n')[0]);Thread.Sleep(250);}
+ while(!Text().Contains("접근 거부 ")){if(sample.ElapsedMilliseconds>15000)throw new Exception("관찰 표본 "+Text().Split('\n')[0]);Thread.Sleep(250);}
  Note("관찰 표본 대기 ms "+sample.ElapsedMilliseconds);
  Click(121);WaitFor(122,3000);Click(106);
  Note("작업 그룹·저장소·관찰·완료 표시 확인");
@@ -274,6 +276,88 @@ class CheckWindow {
  if(task.ExitCode!=0||(p!=null&&!p.HasExited&&!Ready(108)))throw new Exception("측정 범위 또는 작업 실패");
  }
  }
+
+ // All tests address only the child created by Start(). The message round trip
+ // is a scheduling proxy. No keyboard hooks, focus changes or physical input.
+ [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h,uint m,IntPtr wp,IntPtr lp,int flags,uint timeout,out IntPtr result);
+ static void Study(bool longRun){
+ Click(118);Click(122);WaitFor(124,3000);
+ Thread.Sleep(8800);Click(122);WaitFor(126,3000);
+ if(!Text().Contains("조치 전")&&!Text().Contains("조치 표시"))throw new Exception("study");
+ if(!longRun){
+ // Trigger a mark 2.5 seconds into a normal four-second interval. A stale
+ // pre-wait timestamp falsely reports a late wakeup in this case.
+ Thread.Sleep(1800);
+ SendMessage(GetDlgItem(w,126),12,IntPtr.Zero,"NaN 10 4 3");Click(124);
+ if(!Text().Contains("양수 네 개"))throw new Exception("validation");
+ SendMessage(GetDlgItem(w,126),12,IntPtr.Zero,"12 100 80 5");Click(124);
+ if(!Text().Contains("8.33건/초"))throw new Exception("manual input");
+ Click(119);if(!Text().Contains("조치 시점을"))throw new Exception("baseline");
+ Click(120);Click(121);Snap("study");
+ Thread.Sleep(10500);
+ if(!Text().Contains("직후  +"))throw new Exception("immediate");
+ Click(106);Click(123);Click(123);Thread.Sleep(3300);
+ if(!Text().Contains("공백 0개"))throw new Exception("mark interference "+String.Join(" ",Text().Split('\n').Take(3)));
+ Note(Text().Split('\n')[1]);
+ Click(121);Click(124);if(!Text().Contains("8.33건/초"))throw new Exception("lost result");return;
+ }
+ // Closed file scope. Return exactly the same page data to all requests.
+ using(var file=new FileStream(Path.Combine(output,"own-cache.bin"),FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,65536,FileOptions.DeleteOnClose))
+ using(var meter=Process.GetCurrentProcess()){
+ const int size=16*1048576;
+ var buffer=new byte[65536];new Random(27).NextBytes(buffer);
+ for(int i=0;i<size;i+=buffer.Length)file.Write(buffer,0,buffer.Length);
+ file.Flush();
+ IntPtr cache=IntPtr.Zero;
+ try{
+ var sw=new Stopwatch();long expected=0;
+ foreach(var target in new[]{-2,-1,0,60,300,600}){
+ if(target==0){Click(119);if(!Text().Contains("조치 시점을"))throw new Exception("missing baseline");sw.Start();Marshal.FreeHGlobal(cache);cache=IntPtr.Zero;}
+ if(target>0)Thread.Sleep(Math.Max(0,target*1000-(int)sw.ElapsedMilliseconds));
+ if(sw.ElapsedMilliseconds>target*1000+5000&&target>=0)throw new Exception("clock drift");
+ var time=sw.Elapsed.TotalSeconds;
+ meter.Refresh();long before=meter.PrivateMemorySize64;
+ var timer=Stopwatch.StartNew();long bytes=0;long value=0;
+ if(cache==IntPtr.Zero){
+ cache=Marshal.AllocHGlobal(size);file.Position=0;
+ while(bytes<size){int got=file.Read(buffer,0,buffer.Length);if(got==0)throw new EndOfStreamException();Marshal.Copy(buffer,0,IntPtr.Add(cache,(int)bytes),got);bytes+=got;}
+ }
+ var load=timer.Elapsed.TotalMilliseconds;
+ for(int pass=0;pass<32;pass++)for(int j=0;j<size;j+=4096)value+=Marshal.ReadByte(cache,j+pass);
+ var done=timer.Elapsed.TotalMilliseconds;
+ if(target==-2){expected=value;continue;}
+ if(value!=expected)throw new Exception("result mismatch");
+ var events=new List<double>();
+ for(int i=0;i<100;i++){
+ IntPtr reply;long stamp=Stopwatch.GetTimestamp();
+ if(SendMessageTimeout(w,0x000E,IntPtr.Zero,IntPtr.Zero,2,1500,out reply)==IntPtr.Zero||reply==IntPtr.Zero)throw new Exception("own WM_GETTEXTLENGTH");
+ events.Add((Stopwatch.GetTimestamp()-stamp)*1000.0/Stopwatch.Frequency);Thread.Sleep(3);
+ }
+ events.Sort();meter.Refresh();
+ Note(String.Format("cache {0} elapsed {1:F3} private {2:F2}/{3:F2} MiB logical {4} B refill {5:F3} ms done {6:F3} ms passes/s {7:F1} p95 {8:F4} ms n=100 check {9}",target,time,before/1048576.0,meter.PrivateMemorySize64/1048576.0,bytes,load,done,32000/done,events[94],value));
+ }
+ Thread.Sleep(7000);
+ var report=Text();Note(report);Snap("durability");
+ if(!new[]{"전  -","직후  +","1분  +","5분  +","10분  +"}.All(report.Contains)||!report.Contains("효과 미확인"))throw new Exception("checkpoint missing");
+ }finally{if(cache!=IntPtr.Zero)Marshal.FreeHGlobal(cache);}
+ }
+ }
+ static void Hour(){
+ Click(118);var timer=Stopwatch.StartNew();Note("관찰 시작 "+DateTime.UtcNow.ToString("o"));
+ Click(123);WaitFor(124,3000);
+ Measure("60분 관찰",3600,n=>{
+ if(n%600==120){Click(120);WaitFor(123,3000);Click(106);WaitFor(124,3000);}
+ if(n%600==180)ShowWindow(w,6);
+ if(n%600==200)ShowWindow(w,9);
+ if(n%600==240)Click(123);
+ if(n%300==0){p.Refresh();Note("경과 "+timer.Elapsed.TotalSeconds+" 핸들 "+p.HandleCount+" 스레드 "+p.Threads.Count+" GDI "+GetGuiResources(p.Handle,0)+" USER "+GetGuiResources(p.Handle,1)+" "+Text().Split('\n')[1]);}
+ });
+ var end=Stopwatch.StartNew();
+ while(!Text().Contains("관찰 종료")){if(end.ElapsedMilliseconds>12000)throw new Exception("watch did not stop"); Thread.Sleep(100);}
+ Note("관찰 종료 "+DateTime.UtcNow.ToString("o")+" QPC "+timer.Elapsed.TotalSeconds);
+ Note(String.Join(" ",Text().Split('\n').Take(3)));
+ if(!Text().Contains("표시 6회"))throw new Exception("lost mark");
+ }
  static void Soak(){
  Click(118);
  for(int i=1;i<=2;i++){
@@ -285,7 +369,7 @@ class CheckWindow {
  if(n%600==200){ShowWindow(w,9);}
  if(n%600==240){Click(123);}
  if(n%300==0){p.Refresh();Note("핸들 "+p.HandleCount+" 스레드 "+p.Threads.Count+" GDI "+GetGuiResources(p.Handle,0)+" USER "+GetGuiResources(p.Handle,1));}});
- WaitFor(122,12000);Note("관찰 종료 "+DateTime.UtcNow.ToString("o"));
+ var grace=Stopwatch.StartNew();while(!Text().Contains("관찰 종료")&&Ready(124)){if(grace.ElapsedMilliseconds>12000)throw new Exception("watch timeout");Thread.Sleep(200);}Note("관찰 종료 "+DateTime.UtcNow.ToString("o"));
  Note(Text().Split('\n')[1]);
  }
  }
@@ -375,11 +459,11 @@ class CheckWindow {
  var sw=Stopwatch.StartNew();
  if(p!=null && p.HasExited)p.Dispose();
  w=IntPtr.Zero;
- p=Process.Start(si);
+ p=Process.Start(si);var spawned=sw.Elapsed.TotalMilliseconds;
  if(!p.WaitForInputIdle(8000))throw new Exception("창 응답 지연");
- do{p.Refresh();w=p.MainWindowHandle;if(sw.ElapsedMilliseconds>9000)throw new Exception("창 없음");}while(w==IntPtr.Zero);
+ var idle=sw.Elapsed.TotalMilliseconds;do{p.Refresh();w=p.MainWindowHandle;if(sw.ElapsedMilliseconds>9000)throw new Exception("창 없음");}while(w==IntPtr.Zero);
  WaitFor(101,2000);
- Note("첫 버튼 준비 ms "+sw.Elapsed.TotalMilliseconds.ToString("F1")+"  DPI "+GetDpiForWindow(w));
+ Note("첫 버튼 준비 ms "+sw.Elapsed.TotalMilliseconds.ToString("F1")+"  DPI "+GetDpiForWindow(w)+" · 생성 "+spawned.ToString("F1")+" 입력대기 "+idle.ToString("F1"));
  var instance=new PerformanceCounterCategory("Process").GetInstanceNames().First(n=>(n==p.ProcessName||n.StartsWith(p.ProcessName+"#"))&&Counter("Process","ID Process",n).RawValue==p.Id);
  privateWs=Counter("Process","Working Set - Private",instance);
  }
@@ -458,7 +542,7 @@ class CheckWindow {
  }
  static int Main(string[] args){int result=Run(args);return Environment.ExitCode!=0?Environment.ExitCode:result;}
  static int Run(string[] args){
- if(args.Length!=3||!"locked keys minimized host earlyback signals design marks none isolated cycles starts quick three pages soak M1 M2 M3 scan large paired scale-probe scale".Split(' ').Contains(args[2]))return 2;
+ if(args.Length!=3||!"locked keys minimized host earlyback signals design marks none isolated cycles starts quick three pages soak hour study durability M1 Mdev1 M2 M3 scan large paired scale-probe scale".Split(' ').Contains(args[2]))return 2;
 SetProcessDpiAwarenessContext(new IntPtr(-4));
  Thread.CurrentThread.CurrentCulture=CultureInfo.InvariantCulture;
  output=Path.GetFullPath(args[0]);
@@ -472,11 +556,11 @@ SetProcessDpiAwarenessContext(new IntPtr(-4));
  if(args[2]=="paired"){Paired(exe);return 0;}
  argsCycles=args[2]=="cycles";design=args[2]=="design";Start(exe);
  if(args[2]=="scale-probe"||args[2]=="scale"){ScaleTest(args[2]=="scale"?100000:256);}
- else if(args[2]=="scan"||args[2]=="M3"||args[2]=="large"){ScanTest(args[2]=="M3",args[2]=="large"?10000:1000);}else if(args[2]=="M1"||args[2]=="M2"){
+ else if(args[2]=="scan"||args[2]=="M3"||args[2]=="large"){ScanTest(args[2]=="M3",args[2]=="large"?10000:1000);}else if(args[2]=="M1"||args[2]=="Mdev1"||args[2]=="M2"){
  Click(101);WaitFor(108,15000);Thread.Sleep(1500);
  Workload(args[2]);
  Click(102);WaitFor(101,10000);
- }else if(design){Design();}else if(args[2]=="pages"){NewPages();}else if(args[2]=="soak"){Soak();}
+ }else if(args[2]=="hour"){Hour();}else if(args[2]=="study"||args[2]=="durability"){Study(args[2]=="durability");}else if(design){Design();}else if(args[2]=="pages"){NewPages();}else if(args[2]=="soak"){Soak();}
  else if(args[2]=="cycles"){
  Stress();
  }else if(args[2]=="earlyback"){

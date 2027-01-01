@@ -77,7 +77,7 @@ class Workload:NativeWindow{
  if(Environment.ProcessorCount<8)return 2;
  if(args.Length==2&&args[0]=="pair"){
  if(!int.TryParse(args[1],out pair)||pair<0||pair>=15)return 2;
- }else if(args.Length!=1||!new[]{"M0","M1","M2","M3","M4","M4long"}.Contains(args[0]))return 2;
+ }else if(args.Length!=1||!new[]{"M0","M1","Mdev1","M2","M3","M4","M4long"}.Contains(args[0]))return 2;
  string cwd=Directory.GetCurrentDirectory();
  if(!cwd.StartsWith(@"C:\",StringComparison.OrdinalIgnoreCase)||new DriveInfo("C").AvailableFreeSpace<10737418240L)return 3;
  root=Path.Combine(cwd,"evidence","probe-"+Guid.NewGuid().ToString("N"));
