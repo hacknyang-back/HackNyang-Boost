@@ -123,9 +123,95 @@ class CheckWindow {
  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rectangle r);
  [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h,ref Point pt);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h,int m,IntPtr wp,string value);
+ [DllImport("user32.dll")] static extern IntPtr GetLastActivePopup(IntPtr owner);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder buf,int size);
+ static void ApproveBuild(bool yes){
+   WaitFor(123,3000);
+   uint pid;
+   if(GetWindowThreadProcessId(w,out pid)==0||pid!=p.Id||!PostMessage(w,0x111,(IntPtr)123,GetDlgItem(w,123)))throw new Exception("trial");
+   var sw=Stopwatch.StartNew();
+   while(sw.ElapsedMilliseconds<5000){
+    var dialog=GetLastActivePopup(w);
+    var label=new StringBuilder(128);
+    if(dialog!=w&&dialog!=IntPtr.Zero&&GetWindowThreadProcessId(dialog,out pid)!=0&&pid==p.Id&&
+       GetWindowText(dialog,label,128)>0&&label.ToString()=="신뢰한 프로젝트 한 건"){
+      var button=GetDlgItem(dialog,yes?6:7);
+      if(button!=IntPtr.Zero&&IsWindowVisible(button)&&PostMessage(button,245,IntPtr.Zero,IntPtr.Zero)){
+        Thread.Sleep(250);return;
+      }
+    }
+    Thread.Sleep(30);
+   }
+   throw new Exception("no own confirmation");
+ }
+ static void Exercise(bool admission){
+   Click(118);WaitFor(127,3000);Click(127);
+   if(!Text().Contains("시작 프로그램"))throw new Exception("startup");
+   Note(Text().Split('\n')[1]);Click(122);Click(123);
+   if(!Text().Contains("덮어쓰지"))throw new Exception("manual conflict");
+   Click(124);Click(123);
+   if(!Text().Contains("처음 켬 / 최근 끔"))throw new Exception("manual difference");
+   Click(124);Click(122);
+   if(!Text().Contains("원래 값과 같아요"))throw new Exception("manual revert");
+   Click(124);Click(124);
+   for(int i=1;i<=9;i++){
+     Click(120);Note(Text().Split('\n')[0]);
+     if(i==6)Note(Text().Split('\n')[2]);
+     if(i==8||i==9){
+       Click(121);
+       if(!Ready(123)){if(i==9)throw new Exception("topmost unsupported");Note("capture unavailable");continue;}
+       Click(123);Note(Text().Split('\n').First(x=>x.Contains("확인")||x.Contains("실패")));
+       if(!Text().Contains("적용 후 값 확인"))throw new Exception("window apply");
+       Click(122);Click(123);
+       if(!Text().Contains("원복 후 이전 값 확인"))throw new Exception("window restore");
+       Note("window restored "+i);
+     }
+   }
+   Click(106);Click(128);Click(119);Click(120);
+   if(!Text().Contains("8 GiB · 4 vCPU"))throw new Exception("capacity");
+   Click(106);Click(121);WaitFor(124,3000);Thread.Sleep(13000);Click(128);
+   if(!Text().Contains("호스트 프로세스"))throw new Exception("observation");
+   Note(Text());Click(106);Click(129);WaitFor(130,3000);
+   Click(119);SendMessage(GetDlgItem(w,130),12,IntPtr.Zero,"C:\\..\\test");Click(120);
+   if(Ready(123))throw new Exception("invalid path");
+   string dir=Path.Combine(output,"cargo-case");
+   if(!CreateDirectory(dir,IntPtr.Zero))throw new Exception("fresh");
+   File.WriteAllText(Path.Combine(dir,"Cargo.toml"),"[workspace]\n[package]\nname=\"trial\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[[bin]]\nname=\"trial\"\npath=\"main.rs\"\n");
+   File.WriteAllText(Path.Combine(dir,"Cargo.lock"),"version = 4\n\n[[package]]\nname = \"trial\"\nversion = \"0.1.0\"\n");
+   File.WriteAllText(Path.Combine(dir,"main.rs"),"fn main(){ std::process::exit(43); }");
+   var path=Path.Combine(dir,@"target\boost-build\debug\trial.exe");
+   SendMessage(GetDlgItem(w,130),12,IntPtr.Zero,dir);Click(120);ApproveBuild(false);
+   if(File.Exists(path)||!Ready(123))throw new Exception("refusal");
+   File.AppendAllText(Path.Combine(dir,"Cargo.toml"),"\n# change\n");
+   ApproveBuild(true);WaitFor(130,3000);
+   if(File.Exists(path)||!Text().Contains("실행하지"))throw new Exception("changed");
+   Click(121);Click(120);ApproveBuild(true);WaitFor(122,3000);Click(122);
+   if(File.Exists(path)||!Text().Contains("해제"))throw new Exception("cancel");
+   Click(121);Click(120);ApproveBuild(true);WaitFor(130,45000);
+   if(!Text().Contains("성공")||!File.Exists(path))throw new Exception("build "+Text().Split('\n')[1]);
+   using(var child=Process.Start(new ProcessStartInfo(path){CreateNoWindow=true,UseShellExecute=false})){
+      if(!child.WaitForExit(8000)||child.ExitCode!=43)throw new Exception("verification");
+   }
+   Note(Text().Split('\n').First(x=>x.Contains("성공")));
+   if(admission){
+     File.WriteAllText(Path.Combine(dir,"main.rs"),"fn main(){ std::process::exit(44); }");
+     Click(119);Click(121);Click(120);ApproveBuild(true);WaitFor(130,155000);
+     var line=Text().Split('\n').FirstOrDefault(x=>x.Contains("조건부 · 2개 · 성공"));
+     if(line==null && !Text().Contains("대기만 취소"))throw new Exception("admission "+Text().Split('\n')[1]);
+     Note(line??"unstable or timeout");
+     using(var child=Process.Start(new ProcessStartInfo(path){CreateNoWindow=true,UseShellExecute=false})){
+       if(!child.WaitForExit(8000)||child.ExitCode!=(line==null?43:44))throw new Exception("result");
+     }
+   }
+   Click(106);Click(121);Note("workflow ok");
+ }
  static void NewPages(){
  Click(118);WaitFor(119,2000);
- if(design)Board("10-work",new[]{106,119,120,121,122,123});
+ if(design){Board("10-work",new[]{106,119,120,121,122,123,127,128,129});
+ Click(127);Board("17-windows",new[]{106,119,120,121,122,123,124});Click(106);
+ Click(128);Board("18-vm",new[]{106,119,120,121});Click(106);
+ Click(129);Board("19-build",new[]{106,119,120,121,130});Click(106);
+ }
  Click(120);Click(120);
  if(!Text().Contains("★ 지금 필요"))throw new Exception("그룹 선택");
  SendMessage(GetDlgItem(w,126),12,IntPtr.Zero,"TEST-별칭");Click(124);
@@ -307,11 +393,14 @@ class CheckWindow {
  }finally{foreach(var f in files)f.Dispose();}
  }
 
- static void PairScan(string exe){
- var baseExe=Path.GetFullPath(@"target\dev2\HackNyangBoost.exe");
+ static void PairScan(string exe,string mode){
+ bool old=mode=="scan-pair";
+ var baseExe=mode=="eco"?exe:Path.GetFullPath(old?@"target\dev2\HackNyangBoost.exe":@"target\dev3\HackNyangBoost.exe");
+ if(mode!="eco"){
  using(var hash=System.Security.Cryptography.SHA256.Create())
  using(var file=File.OpenRead(baseExe))
- if(BitConverter.ToString(hash.ComputeHash(file)).Replace("-","")!="26D6C7BBCCE3125CD688AB3BC046462A3351B7153B70A74B9944821C031F453A")throw new Exception("dev2 checksum");
+ if(BitConverter.ToString(hash.ComputeHash(file)).Replace("-","")!=(old?"26D6C7BBCCE3125CD688AB3BC046462A3351B7153B70A74B9944821C031F453A":"9CAD207D1CDCDB658AC31CC5762961065D52B8E9CD9B1F51C7C415434B2C7CEB"))throw new Exception("baseline checksum");
+ }
  if(new DriveInfo("C").AvailableFreeSpace<10737418240L)throw new Exception("budget");
  var dir=Path.Combine(output,"scope");if(!CreateDirectory(dir,IntPtr.Zero))throw new Exception("new directory");
  var files=new List<FileStream>();string reference=null;
@@ -331,6 +420,7 @@ class CheckWindow {
   Start(test?exe:baseExe);
   Click(118);Click(119);WaitFor(125,3000);
   SendMessage(GetDlgItem(w,125),12,IntPtr.Zero,dir);
+  if(test&&mode=="eco")Click(121);
   Click(120);Thread.Sleep(450);
   Io first,last;var events=new List<double>();double peak=0;long nextMemory=0;
   if(!GetProcessIoCounters(p.Handle,out first))throw new Exception("io before");
@@ -351,6 +441,10 @@ class CheckWindow {
   if(!GetProcessIoCounters(p.Handle,out last))throw new Exception("io after");
   var text=Text();var sizes=text.Split('\n').First(x=>x.Contains("고유 할당"));
   Note(text.Split('\n').First(x=>x.Contains("개 파일"))+" "+sizes+" events="+events.Count);
+  if(mode=="eco"){
+    if(test){Note(text.Split('\n').First(x=>x.Contains("이 검사만 절전 양보")));if(!text.Contains("EcoQoS 요청 확인"))throw new Exception("policy unverified");}
+    else if(text.Contains("이 검사만 절전 양보"))throw new Exception("policy leak");
+  }
   if(reference==null)reference=sizes;
   if(!text.Contains("선택 범위 완료 · 4096개 파일 · 제외·누락 0개")||sizes!=reference||!sizes.Contains("논리 0.50 MiB")||events.Count==0)throw new Exception("scan result");
   logData.WriteLine("{0},{1},{2},{3:F3},{4:F3},{5:F3},{6},{7},{8}",r,k,test?"B":"A",timer.Elapsed.TotalMilliseconds,used,peak,last.readBytes-first.readBytes,last.writeBytes-first.writeBytes,String.Join(" ",events.Select(x=>x.ToString("F4"))));logData.Flush();
@@ -645,7 +739,7 @@ class CheckWindow {
  }
  static int Main(string[] args){int result=Run(args);return Environment.ExitCode!=0?Environment.ExitCode:result;}
  static int Run(string[] args){
- if(args.Length!=3||!"locked keys minimized host earlyback signals design marks none isolated cycles starts quick three personal pages soak hour study durability M1 Mdev1 M2 M3 scan large paired scan-pair storage-edge scale-probe scale".Split(' ').Contains(args[2]))return 2;
+ if(args.Length!=3||!"locked keys minimized host earlyback signals design marks none isolated cycles starts quick exercise admission three personal pages soak hour study durability M1 Mdev1 M2 M3 scan large paired scan-pair scan3 eco storage-edge scale-probe scale".Split(' ').Contains(args[2]))return 2;
 SetProcessDpiAwarenessContext(new IntPtr(-4));
  Thread.CurrentThread.CurrentCulture=CultureInfo.InvariantCulture;
  output=Path.GetFullPath(args[0]);
@@ -656,10 +750,11 @@ SetProcessDpiAwarenessContext(new IntPtr(-4));
  using(log=new StreamWriter(Path.Combine(output,"run.txt"),false,Encoding.UTF8)){
  try{
  Note(DateTime.UtcNow.ToString("o")+"  논리 CPU "+Environment.ProcessorCount);
- if(args[2]=="scan-pair"){PairScan(exe);return 0;}
+ if(args[2]=="scan-pair"||args[2]=="scan3"||args[2]=="eco"){PairScan(exe,args[2]);return 0;}
  if(args[2]=="paired"){Paired(exe);return 0;}
  argsCycles=args[2]=="cycles";design=args[2]=="design";Start(exe);
- if(args[2]=="storage-edge"){StorageEdge();}
+ if(args[2]=="exercise"||args[2]=="admission"){Exercise(args[2]=="admission");}
+ else if(args[2]=="storage-edge"){StorageEdge();}
  else if(args[2]=="scale-probe"||args[2]=="scale"){ScaleTest(args[2]=="scale"?100000:256);}
  else if(args[2]=="scan"||args[2]=="M3"||args[2]=="large"){ScanTest(args[2]=="M3",args[2]=="large"?10000:1000);}else if(args[2]=="M1"||args[2]=="Mdev1"||args[2]=="M2"){
  Click(101);WaitFor(108,15000);Thread.Sleep(1500);

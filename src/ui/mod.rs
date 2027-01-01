@@ -21,6 +21,7 @@ use windows_sys::{
 };
 mod layout;
 mod tools;
+mod tune;
 use tools::{ALIAS, INPUT, WORK};
 mod paint;
 const MORE: i32 = 117;
@@ -81,6 +82,9 @@ enum Page {
     #[default]
     Home,
     Work,
+    Settings,
+    Capacity,
+    Build,
     Effect,
     Space,
     Groups,
@@ -150,6 +154,9 @@ impl State {
             Page::Compare => "최근 세 회차 비교".into(),
             Page::Home => "1분 진단".into(),
             Page::Effect => "조치 후 10분 · 변화 비교".into(),
+            Page::Settings => "Windows 환경 점검".into(),
+            Page::Capacity => "VMware와 호스트 여유".into(),
+            Page::Build => "새 빌드 한 건 시작".into(),
             Page::Work => "작업 중 지켜보기".into(),
             Page::Space => "정리냥  ·  저장 공간".into(),
             Page::Task => "다음 작업을 언제 시작할까요?".into(),
@@ -179,23 +186,43 @@ impl State {
             self.health = None;
             self.quick = None;
         }
+        if self.page == Page::Build && page != Page::Build {
+            self.tools.launch.cancel();
+        }
+        if page != Page::Settings {
+            self.tools.desk.clear();
+        }
         self.page = page;
         if matches!(page, Page::Home | Page::Active | Page::Result) && !child(w, EDIT).is_null() {
             caption(child(w, EDIT), "");
         }
         unsafe {
-            for i in START..=ALIAS {
+            for i in START..=130 {
                 ShowWindow(child(w, i), SW_HIDE);
             }
             if matches!(
                 page,
-                Page::Work | Page::Effect | Page::Space | Page::Groups | Page::Task
+                Page::Settings
+                    | Page::Capacity
+                    | Page::Build
+                    | Page::Work
+                    | Page::Effect
+                    | Page::Space
+                    | Page::Groups
+                    | Page::Task
             ) {
                 self.tool_view(w);
                 return;
             }
             let focus = match page {
-                Page::Work | Page::Effect | Page::Space | Page::Groups | Page::Task => return,
+                Page::Settings
+                | Page::Capacity
+                | Page::Build
+                | Page::Work
+                | Page::Effect
+                | Page::Space
+                | Page::Groups
+                | Page::Task => return,
                 Page::Host if self.overview.is_some() && !self.expanded => {
                     caption(
                         child(w, BACK),
@@ -368,9 +395,17 @@ impl State {
             return;
         }
         match (self.page, id) {
-            (Page::Work | Page::Effect | Page::Space | Page::Task | Page::Groups, _) => {
-                self.tool_command(w, id)
-            }
+            (
+                Page::Settings
+                | Page::Capacity
+                | Page::Build
+                | Page::Work
+                | Page::Effect
+                | Page::Space
+                | Page::Task
+                | Page::Groups,
+                _,
+            ) => self.tool_command(w, id),
             (Page::Home | Page::Why, WORK) => self.show(w, Page::Work),
             (Page::Home, POWER) => self.review(w, ""),
             (Page::Power, BACK | 2) => self.show(w, Page::Home),
@@ -749,6 +784,10 @@ fn controls(w: HWND, home: bool) {
             "",
             "",
             "",
+            "Windows 점검",
+            "VM 여유",
+            "새 빌드",
+            "",
         ]
         .iter()
         .enumerate()
@@ -757,7 +796,7 @@ fn controls(w: HWND, home: bool) {
             if matches!(id, START | HOST | WORK | POWER) != home {
                 continue;
             }
-            let (class, style) = if id == INPUT || id == ALIAS {
+            let (class, style) = if id == INPUT || id == ALIAS || id == 130 {
                 (w!("EDIT"), WS_BORDER | ES_AUTOHSCROLL as u32)
             } else if id == EDIT {
                 (
@@ -788,6 +827,15 @@ fn controls(w: HWND, home: bool) {
                     EM_SETCUEBANNER,
                     1,
                     wide("선택한 그룹의 별칭 · 이 창에서만 사용").as_ptr() as isize,
+                );
+            }
+            if id == 130 {
+                SendMessageW(c, EM_SETLIMITTEXT, 3000, 0);
+                SendMessageW(
+                    c,
+                    EM_SETCUEBANNER,
+                    1,
+                    wide("신뢰하는 독립 Rust 프로젝트의 C 폴더").as_ptr() as isize,
                 );
             }
             if id == INPUT {
@@ -915,6 +963,10 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         };
                         if a.tools.hidden != hidden {
                             a.tools.hidden = hidden;
+                            if hidden {
+                                a.tools.launch.cancel();
+                                a.tools.desk.clear();
+                            }
                             a.tools.busy(a.job.is_some());
                             KillTimer(w, 4);
                             KillTimer(w, 5);
@@ -928,7 +980,13 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                                 }
                                 if matches!(
                                     a.page,
-                                    Page::Work | Page::Effect | Page::Space | Page::Task
+                                    Page::Settings
+                                        | Page::Capacity
+                                        | Page::Build
+                                        | Page::Work
+                                        | Page::Effect
+                                        | Page::Space
+                                        | Page::Task
                                 ) {
                                     let p = a.page;
                                     a.show(w, p)
@@ -1045,7 +1103,7 @@ pub fn run() {
             }
             if msg.message == WM_KEYDOWN
                 && msg.wParam == VK_RETURN as usize
-                && matches!(GetDlgCtrlID(msg.hwnd), INPUT | ALIAS)
+                && matches!(GetDlgCtrlID(msg.hwnd), INPUT | ALIAS | 130)
                 && IsWindowVisible(msg.hwnd) != 0
             {
                 if msg.lParam & (1 << 30) == 0 {
@@ -1075,7 +1133,10 @@ pub fn run() {
                 {
                     continue;
                 }
-                if (START..EDIT).contains(&id) || (HOST..INPUT).contains(&id) {
+                if (START..EDIT).contains(&id)
+                    || (HOST..INPUT).contains(&id)
+                    || (127..=129).contains(&id)
+                {
                     SendMessageW(w, WM_COMMAND, id as usize, 0);
                     continue;
                 }

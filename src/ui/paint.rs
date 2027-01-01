@@ -257,6 +257,13 @@ impl Canvas {
         self.fill([45, 126, 662, 1], LINE);
         self.fill([45, 429, 662, 1], LINE);
         let note = match state.page {
+            Page::Settings => "Windows 설정은 직접 확인합니다. 창 전용 옵션은 닫을 때 해제됩니다.",
+            Page::Capacity => {
+                "관측값은 호스트 기준입니다. 실제 VM을 추가하거나 설정을 바꾸지 않습니다."
+            }
+            Page::Build => {
+                "신뢰하는 프로젝트만 선택하세요. 승인 후 실행되는 코드는 격리되지 않습니다."
+            }
             Page::Effect => {
                 "실제 동작은 직접 결정하세요. 이 창의 기록은 공유 요약에 포함되지 않습니다."
             }

@@ -2,8 +2,10 @@
 
 mod collect;
 mod compare;
+mod context;
 mod diagnose;
 mod host;
+mod launch;
 mod ledger;
 mod model;
 mod pdh;

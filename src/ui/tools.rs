@@ -18,11 +18,16 @@ const F: i32 = 124;
 #[derive(Default)]
 pub(super) struct Tools {
     pub session: watch::Session,
+    pub desk: tune::Desk,
+    pub launch: crate::launch::Launch,
+    ram: usize,
+    cores: usize,
     pub scan: Option<storage::Scan>,
     pub selected: u16,
     later: u16,
     idx: usize,
     aliases: [String; 9],
+    eco: bool,
     deep: bool,
     save_history: bool,
     path: String,
@@ -63,6 +68,7 @@ impl Tools {
             });
             s.set_busy(
                 measure
+                    || self.launch.busy()
                     || self.hidden
                     || (session.watch.is_some() && (session.gate.state != Load::Clear || own)),
             );
@@ -70,6 +76,9 @@ impl Tools {
     }
     fn poll(&mut self, measure: bool, page: Page) -> bool {
         let session_changed = self.session.poll();
+        let build_changed = self
+            .launch
+            .poll(&self.session, self.hidden || measure || page != Page::Build);
         let mut update = false;
         self.busy(measure);
         if let Some(scan) = &self.scan {
@@ -109,6 +118,8 @@ impl Tools {
                         "창이 숨겨져 분석만 양보 요청"
                     } else if measure {
                         "1분 측정에 양보 요청"
+                    } else if self.launch.busy() {
+                        "새 빌드에 양보 요청"
                     } else if ctl.busy.load(Acquire) {
                         "작업 안정 또는 수집 지연 해소까지 양보 요청"
                     } else if ctl.waiting.load(Acquire) {
@@ -125,7 +136,9 @@ impl Tools {
                 }
             }
         }
-        if page == Page::Space {
+        if page == Page::Build {
+            build_changed
+        } else if page == Page::Space {
             update
         } else {
             session_changed
@@ -137,6 +150,43 @@ impl State {
         let tools = &self.tools;
         let session = &tools.session;
         match self.page {
+            Page::Build => tools.launch.text(),
+            Page::Capacity => crate::context::capacity(
+                session,
+                self.report.as_ref().map(|r| &r.run),
+                [4, 8, 12, 16, 2][tools.ram],
+                [2, 4, 6, 8, 12, 1][tools.cores],
+            ),
+            Page::Settings => {
+                let mut text = tools.desk.summary.clone();
+                let k = tools.desk.index;
+                if k == 0 {
+                    let list = self
+                        .host
+                        .split_once("■ 시작 앱 등록\n")
+                        .and_then(|(_, tail)| tail.split_once("\n■ ").map(|x| x.0));
+                    if let Some(list) = list {
+                        let _ = write!(
+                            text,
+                            "\n\n상세 조회 당시 · 이름이 같아도 시작 경로나 자동 실행 여부는 다를 수 있어요.\n{list}"
+                        );
+                    } else {
+                        text.push_str("\n등록 수 미확인 · 첫 화면의 상세 조회 후 다시 보세요.");
+                    }
+                }
+                if k < 4 {
+                    let _ = write!(
+                        text,
+                        "\n\n{}",
+                        crate::context::background(
+                            session,
+                            self.report.as_ref().map(|r| &r.run),
+                            k == 3
+                        )
+                    );
+                }
+                text
+            }
             Page::Effect => session.study.text(session.watch.is_some()),
             Page::Space => {
                 let depth = if tools.deep {
@@ -149,6 +199,9 @@ impl State {
                 } else {
                     format!("{}\n\n", storage::summary())
                 };
+                if tools.eco && tools.scan.is_none() {
+                    text.push_str("한 번만 절전 양보 · 이 검사 작업자에만 EcoQoS를 요청합니다. 느려질 수 있고 절감 효과는 미확인입니다.\n");
+                }
                 if tools.planned {
                     let _ = writeln!(
                         text,
@@ -258,7 +311,7 @@ impl State {
                     )
                 } else {
                     format!(
-                        "{}\n\n하던 일은 그대로 두세요. 10분, 30분 또는 60분 동안 함께 바빠지는 작업을 확인해요.\n조치 전후를 비교하려면 30분 이상을 고르고 ‘효과 비교’를 여세요.\n\n  1   먼저 아래에서 관찰 시간을 고르세요.\n  2   끊길 때 표시하면 더 자주 살펴봅니다.\n  3   새 작업을 시작하기 전 ‘다음 작업’을 눌러 보세요.\n\n관찰할 그룹 {}개 · 실행 중인 앱이나 VM을 조작하지 않습니다.\n\n공간이 줄었다면 ‘저장소’에서 폴더별 변화를 확인하세요.",
+                        "지금 하던 일은 그대로 두세요. 무엇을 확인할까요?\n\n  평소 점검과 수업 준비    Windows 점검에서 항목별로 확인\n  VM과 개발을 함께 할 때    10분 관찰 → VM 여유\n  빌드가 밀릴 때    10분 관찰 → 다음 작업 또는 새 빌드\n  공간이 줄었을 때    저장소에서 폴더별 사용량 확인\n  바꾼 뒤 비교할 때    30분 이상 관찰 → 효과 비교\n\n{}  관찰할 그룹 {}개 · 끊길 때 표시하세요.",
                         session.note,
                         tools.selected.count_ones()
                     )
@@ -282,6 +335,50 @@ impl State {
             },
         )];
         match self.page {
+            Page::Capacity => v.extend([(A, "추가 RAM"), (B, "추가 vCPU"), (C, "다시 보기")]),
+            Page::Settings => {
+                v.extend([(A, "이전"), (B, "다음")]);
+                match t.desk.index {
+                    8 | 9 => {
+                        if t.desk.pending() {
+                            v.extend([(E, "한 건 승인"), (F, "취소")]);
+                        } else {
+                            v.extend([(C, "적용 검토"), (D, "원복 검토")]);
+                        }
+                    }
+                    3 => v.push((F, "다시 보기")),
+                    6 => v.extend([(C, "설정 열기"), (F, "값 확인")]),
+                    _ => {
+                        let (has, compare) = t.desk.comparison();
+                        v.extend([
+                            (C, "설정 열기"),
+                            (D, if compare { "현재 켬" } else { "원래 켬" }),
+                            (E, if compare { "현재 끔" } else { "원래 끔" }),
+                            (
+                                F,
+                                if has && !compare {
+                                    "값 대조"
+                                } else if compare {
+                                    "기록 지움"
+                                } else {
+                                    "다시 보기"
+                                },
+                            ),
+                        ]);
+                    }
+                }
+            }
+            Page::Build => {
+                if t.launch.waiting() {
+                    v.push((D, "대기 취소"))
+                } else if t.launch.busy() {
+                    v.push((F, "결과 확인"))
+                } else if t.launch.planned() {
+                    v.extend([(D, "취소"), (E, "한 건 승인")]);
+                } else {
+                    v.extend([(A, "작업자 변경"), (B, "실행 검토"), (C, "시점 변경")]);
+                }
+            }
             Page::Effect => {
                 if t.session.watch.is_some() && !t.session.study.started() {
                     v.push((A, "조치 표시"));
@@ -332,7 +429,15 @@ impl State {
                                 "범위 확인"
                             },
                         ),
-                        (E, "임시 파일 안내"),
+                        (
+                            C,
+                            if t.eco {
+                                "일반 검사"
+                            } else {
+                                "절전 양보"
+                            },
+                        ),
+                        (E, "임시 파일"),
                         (
                             F,
                             if t.save_history {
@@ -397,10 +502,14 @@ impl State {
     }
     pub(super) fn tool_view(&mut self, w: HWND) {
         let field = child(w, EDIT);
+        if self.page == Page::Settings {
+            self.tools.desk.refresh(w);
+        }
+        let build = self.page == Page::Build && self.tools.launch.preparing();
         let input = self.page == Page::Space && self.tools.scan.is_none();
         unsafe {
             let font = paint::font(scale(w), 16, false);
-            for id in [EDIT, INPUT, ALIAS] {
+            for id in [EDIT, INPUT, ALIAS, 130] {
                 SendMessageW(child(w, id), WM_SETFONT, font as usize, 0);
             }
             if !self.font.is_null() {
@@ -416,7 +525,11 @@ impl State {
             45,
             136,
             662,
-            if input || groups { 232 } else { 282 },
+            if input || groups || build || self.page == Page::Work {
+                232
+            } else {
+                282
+            },
         );
         if groups {
             let effect = self.page == Page::Effect;
@@ -446,6 +559,14 @@ impl State {
         if input {
             place(w, INPUT, 45, 380, 662, 34);
         }
+        if self.page == Page::Work {
+            for i in 0..3 {
+                place(w, 127 + i, 45 + 224 * i, 377, 214, 41);
+            }
+        }
+        if build {
+            place(w, 130, 45, 380, 662, 34);
+        }
         let buttons = self.tool_buttons();
         let dx = 672 / buttons.len() as i32;
         for (i, (id, label)) in buttons.iter().enumerate() {
@@ -456,7 +577,9 @@ impl State {
         unsafe {
             SetFocus(child(
                 w,
-                if input {
+                if build {
+                    130
+                } else if input {
                     INPUT
                 } else if self.page == Page::Effect {
                     ALIAS
@@ -472,13 +595,14 @@ impl State {
             self.tools.session.watch.is_some(),
             self.tools.session.task.active(),
         );
+        let build_was_busy = (self.tools.launch.waiting(), self.tools.launch.busy());
         let changed = self.tools.poll(self.job.is_some(), self.page);
         let after = (
             self.tools.scan.is_some(),
             self.tools.session.watch.is_some(),
             self.tools.session.task.active(),
         );
-        if after == (false, false, false) {
+        if after == (false, false, false) && !self.tools.launch.busy() {
             unsafe {
                 KillTimer(w, 6);
             }
@@ -489,11 +613,13 @@ impl State {
         }
         if !matches!(
             self.page,
-            Page::Work | Page::Effect | Page::Task | Page::Space
+            Page::Capacity | Page::Build | Page::Work | Page::Effect | Page::Task | Page::Space
         ) {
             return;
         }
-        if (self.page == Page::Space && before.0 != after.0)
+        if (self.page == Page::Build
+            && build_was_busy != (self.tools.launch.waiting(), self.tools.launch.busy()))
+            || (self.page == Page::Space && before.0 != after.0)
             || (matches!(self.page, Page::Work | Page::Effect) && before.1 != after.1)
             || (self.page == Page::Task && before.2 != after.2)
         {
@@ -522,6 +648,17 @@ impl State {
             );
             return;
         }
+        if page == Page::Work && (127..=129).contains(&id) {
+            self.show(
+                w,
+                match id {
+                    127 => Page::Settings,
+                    128 => Page::Capacity,
+                    _ => Page::Build,
+                },
+            );
+            return;
+        }
         if !self.tool_buttons().iter().any(|b| b.0 == id) {
             return;
         }
@@ -542,6 +679,36 @@ impl State {
         let s = &mut t.session;
         let mask = 1 << t.idx;
         match (page, id) {
+            (Page::Settings, _) => t.desk.command(w, id),
+            (Page::Capacity, A) => t.ram = (t.ram + 1) % 5,
+            (Page::Capacity, B) => t.cores = (t.cores + 1) % 6,
+            (Page::Capacity, C) => {}
+            (Page::Build, A) => t.launch.jobs_index = t.launch.jobs_index % 2 + 1,
+            (Page::Build, C) => t.launch.delay = !t.launch.delay,
+            (Page::Build, B) => {
+                let mut buf = [0u16; 3001];
+                let n = unsafe { GetWindowTextW(child(w, 130), buf.as_mut_ptr(), 3001) };
+                t.launch
+                    .review(&String::from_utf16_lossy(&buf[..n as usize]));
+            }
+            (Page::Build, D) => t.launch.cancel(),
+            (Page::Build, E) => {
+                if let Some(question) = t.launch.prompt()
+                    && !t.hidden
+                    && unsafe {
+                        MessageBoxW(
+                            w,
+                            wide(&question).as_ptr(),
+                            w!("신뢰한 프로젝트 한 건"),
+                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                        ) == IDYES
+                    }
+                    && unsafe { IsIconic(w) == 0 && IsWindowVisible(w) != 0 }
+                {
+                    t.launch.approve(s);
+                }
+            }
+            (Page::Build, F) => {}
             (Page::Work, A) => {
                 self.show(w, Page::Space);
                 return;
@@ -696,8 +863,15 @@ impl State {
                         "삭제 대상 없음 · 취소 시 그때까지 확인한 범위만 표시합니다.".into()
                 } else {
                     t.planned = false;
-                    match storage::scan(path.into(), t.deep, s.watch.is_some(), t.save_history) {
+                    match storage::scan_with_mode(
+                        path.into(),
+                        t.deep,
+                        s.watch.is_some() || t.launch.busy(),
+                        t.save_history,
+                        t.eco,
+                    ) {
                         Ok(scan) => {
+                            t.eco = false;
                             t.progress = None;
                             t.scan = Some(scan);
                             t.storage_text = "분석 준비 중".into()
@@ -705,6 +879,10 @@ impl State {
                         Err(_) => t.storage_text = "분석기 시작 실패".into(),
                     }
                 }
+            }
+            (Page::Space, C) if t.scan.is_none() => {
+                t.eco = !t.eco;
+                t.planned = false;
             }
             (Page::Space, C) => {
                 if let Some(a) = &t.scan {
@@ -742,7 +920,7 @@ impl State {
             _ => return,
         }
         t.busy(false);
-        if t.scan.is_some() || t.session.watch.is_some() {
+        if t.scan.is_some() || t.session.watch.is_some() || t.launch.busy() {
             unsafe {
                 SetTimer(w, 6, 200, None);
             }
@@ -776,6 +954,9 @@ fn b24_settings_allowlist() {
 }
 fn settings(w: HWND, space: bool) {
     let (uri, help) = settings_target(space);
+    open_settings(w, uri, help)
+}
+pub(super) fn open_settings(w: HWND, uri: &str, help: &str) {
     unsafe {
         if MessageBoxW(
             w,

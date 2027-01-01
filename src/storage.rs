@@ -216,12 +216,37 @@ fn category(name: &str, parent: usize) -> usize {
     let n = name.to_ascii_lowercase();
     match n.as_str() {
         _ if protected(&n) => 4,
-        "target" | "node_modules" | "npm-cache" | ".pnpm-store" | "pip" | "uv"
-        | "ms-playwright" | "go-build" | ".cargo" => 1,
+        "target" | ".venv" | "venv" | "node_modules" | "npm-cache" | ".pnpm-store" | "pip"
+        | "uv" | "ms-playwright" | "go-build" | ".cargo" => 1,
         "temp" | "tmp" => 0,
         _ if disk_image(&n) => 2,
         _ => parent,
     }
+}
+const KINDS: [&str; 6] = [
+    "Rust 산출물",
+    "Node 의존성",
+    "Python 환경",
+    "패키지 캐시",
+    "브라우저 시험",
+    "기타 개발 환경",
+];
+fn development(n: &str) -> Option<usize> {
+    match n {
+        "target" => Some(0),
+        "node_modules" => Some(1),
+        ".venv" | "venv" => Some(2),
+        "npm-cache" | ".pnpm-store" | "pip" | "uv" | "go-build" => Some(3),
+        "ms-playwright" => Some(4),
+        ".cargo" => Some(5),
+        _ => None,
+    }
+}
+fn classify_old(last: i64, now: u64) -> bool {
+    last >= 116444736000000000
+        && now.checked_sub(30 * 86400).is_some_and(|cutoff| {
+            (last - 116444736000000000) as u64 <= cutoff.saturating_mul(10_000_000)
+        })
 }
 #[derive(Default, Clone, Debug)]
 pub struct ResultSet {
@@ -242,7 +267,11 @@ pub struct ResultSet {
     seconds: u64,
     wall_ms: u64,
     pause_ms: u64,
+    eco: Option<&'static str>,
     thin: usize,
+    dev: [(usize, u64); 6],
+    old: (usize, u64),
+    git: usize,
     protected_skips: usize,
     when: u64,
     pub done: bool,
@@ -300,6 +329,12 @@ impl ResultSet {
             "경과 {}ms · 일시정지·양보 대기 {}ms · 압축·희소 {}개 · 링크 경계·오프라인 등 제외 {}개",
             self.wall_ms, self.pause_ms, self.thin, self.protected_skips
         );
+        if let Some(status) = self.eco {
+            let _ = writeln!(
+                s,
+                "이 검사만 절전 양보 · {status} · 작업자 종료로 해제됩니다."
+            );
+        }
         if self.duplicates > 0 {
             let _ = writeln!(
                 s,
@@ -363,6 +398,36 @@ impl ResultSet {
             }
             s.push('\n');
         }
+        for (kind, (count, bytes)) in self.dev.iter().copied().enumerate().filter(|x| x.1.0 != 0) {
+            let _ = writeln!(
+                s,
+                "{}  {}곳 · 고유 할당 {:.2} MiB{}",
+                KINDS[kind],
+                count,
+                mib(bytes),
+                if count > 1 {
+                    " · 여러 위치, 같은 내용인지 미확인"
+                } else {
+                    ""
+                }
+            );
+        }
+        if self.old.0 > 0 {
+            let _ = writeln!(
+                s,
+                "임시 폴더에서 마지막 쓰기 30일 이상 {}개 · {:.2} MiB (단일 링크) · 사용 여부 미확인",
+                self.old.0,
+                mib(self.old.1)
+            );
+        }
+        if self.git > 0 {
+            let _ = writeln!(
+                s,
+                "Git 경계 단서 {}개 · 미커밋·미추적 자료와 복구 기록은 모두 보존하세요.",
+                self.git
+            );
+        }
+        s.push_str("하위 환경은 가장 가까운 분류 한 번만 집계합니다. 경로 이름은 단서이며 원본, 실행 여부, 중복 내용과 Git 보존 상태는 확인하지 않습니다.\n");
         if !self.largest.is_empty() {
             s.push_str("\n큰 하위 폴더 최대 5개 · 이 창에서만 표시\n같은 파일의 여러 링크는 처음 확인한 폴더에만 계산했습니다.\n");
             for (bytes, name) in &self.largest {
@@ -412,6 +477,7 @@ struct Worker<'a> {
     blocked: bool,
     slice: Instant,
     chunk: usize,
+    env: Option<usize>,
 }
 fn powered() -> bool {
     let mut a = SYSTEM_POWER_STATUS::default();
@@ -530,11 +596,30 @@ impl Worker<'_> {
                         && Some(id.0) == self.out.scope.map(|s| s.0)
                     {
                         let k = entry_category(name, folder, group);
+                        if name.len() == 4
+                            && name[0] == 46
+                            && name
+                                .iter()
+                                .zip(b".git")
+                                .all(|(&a, &b)| a < 128 && (a as u8).eq_ignore_ascii_case(&b))
+                        {
+                            self.out.git += 1;
+                        }
                         if folder {
+                            let parent = self.env;
+                            if matches!(k, 2 | 4 | 0) {
+                                self.env = None
+                            } else if let Some(index) =
+                                development(&String::from_utf16_lossy(name).to_ascii_lowercase())
+                            {
+                                self.out.dev[index].0 += 1;
+                                self.env = Some(index);
+                            }
                             let prior = self.out.unique;
                             if !self.walk(&f, depth + 1, k) {
                                 return false;
                             }
+                            self.env = parent;
                             if depth == 0 {
                                 self.out.rank_folder(name, self.out.unique - prior);
                             }
@@ -595,6 +680,15 @@ impl Worker<'_> {
         if self.seen.insert(id) {
             self.out.unique += size;
             self.out.by[k] += size;
+            if k == 1
+                && let Some(index) = self.env
+            {
+                self.out.dev[index].1 += size;
+            }
+            if k == 0 && v.NumberOfLinks == 1 && classify_old(b.LastWriteTime, self.out.when) {
+                self.out.old.0 += 1;
+                self.out.old.1 += size;
+            }
             if v.NumberOfLinks > 1 {
                 self.out.linked += size
             }
@@ -647,7 +741,49 @@ fn remember(r: &ResultSet) -> Result<Option<Box<ResultSet>>, &'static str> {
         ..Default::default()
     })))
 }
-pub fn scan(path: PathBuf, deep: bool, busy: bool, save: bool) -> std::io::Result<Scan> {
+fn request_eco() -> &'static str {
+    use windows_sys::Win32::System::Threading::*;
+    let bit = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    let mut state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: bit,
+        StateMask: bit,
+    };
+    let len = size_of::<THREAD_POWER_THROTTLING_STATE>() as u32;
+    // This is a dedicated, non-pooled thread. Its policy dies with the scan.
+    unsafe {
+        let thread = GetCurrentThread();
+        if SetThreadInformation(
+            thread,
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            len,
+        ) == 0
+        {
+            return "미지원 또는 실패 · 일반 검사";
+        }
+        state.ControlMask = 0;
+        state.StateMask = 0;
+        if GetThreadInformation(thread, ThreadPowerThrottling, (&raw mut state).cast(), len) != 0
+            && state.StateMask & state.ControlMask & bit == bit
+        {
+            "EcoQoS 요청 확인"
+        } else {
+            "요청 성공 · 실제 상태 미확인"
+        }
+    }
+}
+#[cfg(test)]
+fn scan(path: PathBuf, deep: bool, busy: bool, save: bool) -> std::io::Result<Scan> {
+    scan_with_mode(path, deep, busy, save, false)
+}
+pub fn scan_with_mode(
+    path: PathBuf,
+    deep: bool,
+    busy: bool,
+    save: bool,
+    eco: bool,
+) -> std::io::Result<Scan> {
     let control = Arc::new(Control::default());
     control.busy.store(busy, Ordering::Release);
     let ctl = control.clone();
@@ -660,6 +796,7 @@ pub fn scan(path: PathBuf, deep: bool, busy: bool, save: bool) -> std::io::Resul
                 ctl: &ctl,
                 seen: HashSet::new(),
                 out: ResultSet {
+                    eco: eco.then(request_eco),
                     deep,
                     ..Default::default()
                 },
@@ -669,13 +806,32 @@ pub fn scan(path: PathBuf, deep: bool, busy: bool, save: bool) -> std::io::Resul
                 blocked: true,
                 slice: start,
                 chunk: 0,
+                env: None,
             };
             if w.step()
                 && let Some(dir) = root(&path)
                 && let Some(id) = identity(&dir)
             {
                 w.out.scope = Some(id);
-                let group = category(&path.file_name().unwrap_or_default().to_string_lossy(), 3);
+                w.out.when = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                let group = category(&name, 3);
+                if group == 1
+                    && let Some(k) = development(&name)
+                {
+                    w.env = Some(k);
+                    w.out.dev[k].0 = 1;
+                }
+                if name == ".git" {
+                    w.out.git = 1;
+                }
                 w.out.done = w.walk(&dir, 0, group)
                     && root(&path).and_then(|f| identity(&f)) == Some(id)
                     && !ctl.cancel.load(Ordering::Acquire);
@@ -716,6 +872,28 @@ mod tests {
             ));
         fs::create_dir(&p).unwrap();
         p
+    }
+    #[test]
+    fn e05_age_and_env() {
+        let now = 1800000000u64;
+        let cutoff = ((now - 30 * 86400 + 11644473600) * 10000000) as i64;
+        assert!(classify_old(cutoff, now));
+        assert!(!classify_old(cutoff + 1, now));
+        assert!(!classify_old(116444736000000000, 0));
+        assert!(!classify_old(0, now));
+        let parent = folder();
+        for name in ["a", "b"] {
+            let p = parent.join(name).join(".venv");
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("a"), [0; 8192]).unwrap();
+        }
+        fs::create_dir(parent.join(".git")).unwrap();
+        let job = scan(parent, true, false, false).unwrap();
+        let r = job.rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert!(r.complete());
+        assert_eq!(r.dev[2].0, 2);
+        assert_eq!(r.git, 1);
+        assert_eq!(r.dev[2].1, r.unique);
     }
     #[test]
     fn d06_entry_categories() {
