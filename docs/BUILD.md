@@ -18,7 +18,7 @@ cargo test --locked --features isolated
 cargo build --locked --release --features isolated --target-dir target\practice
 ```
 
-## 실제 창 검증 · v0.2.0-dev.1
+## 실제 창 검증 · v0.2.0-dev.2
 
 C 드라이브에 있는 격리 작업본에서 Windows PowerShell 5.1을 일반 권한으로 엽니다. 각 명령의 종료 코드를 확인하고 실패하면 해당 결과는 제외합니다. `Desk`가 시험마다 별도 데스크톱을 만들어 그 안에서 생성한 창에만 메시지를 보냅니다. 사용자 데스크톱으로 전환하지 않습니다. 결과 경로는 실행마다 새로 지정하세요. 저장 시험은 해당 빌드 옆에도 요약 한 건을 남깁니다. 시험 로그와 화면은 로컬에서만 확인하세요.
 
@@ -36,7 +36,7 @@ foreach ($src in 'CheckWindow','Desk','Workload','Quarantine','CompilePair') {
 rustc --edition 2024 scripts\compare.rs -o evidence\compare.exe
 if ($LASTEXITCODE) { throw 'compare' }
 $exe = '.\target\release\HackNyangBoost.exe'
-foreach ($mode in 'starts','locked','keys','minimized','quick','host','earlyback','pages','scan','signals','design','marks','none','three') {
+foreach ($mode in 'starts','locked','keys','minimized','quick','host','earlyback','pages','scan','signals','design','study','marks','none','three') {
     .\evidence\desk.exe evidence\check.exe "evidence\run-$mode" $exe $mode
     if ($LASTEXITCODE) { throw $mode }
 }
@@ -52,11 +52,17 @@ if ($LASTEXITCODE) { throw 'practice' }
 - 위 반복문에서 별도로 `cycles`는 VM 조회를 제외한 100회 순환, `soak`은 같은 프로세스에서 30분 관찰 두 번, `large`는 자체 생성 빈 파일 1만 개입니다. 실제 측정 중 다른 빌드나 부하 실험을 겹치지 마세요.
 - `cargo test --locked --offline --features authorized-t01 --target-dir target\source-check -- --test-threads=2`는 모의 어댑터와 승인 거부 회귀 전용입니다. 실제 변경용 실행 파일을 만들지 않습니다. 두 기능을 한 번에 켜지 않습니다.
 
+- `storage-edge`는 자체 시험 폴더의 새 파일 1 MiB만 NTFS 압축하고 GetCompressedFileSize와 대조합니다. 분석 중 범위를 바꿔 일부 집계와 비교 거부를 검사합니다. 압축 전후의 유효 크기가 같다면 실험 입력을 확인하세요.
+- `hour`는 한 번의 60분 관찰입니다. 10분마다 페이지 전환·최소화·복원·끊김 표시를 반복합니다. 실제 유효 시간, 공백, 카운터 불완전 수를 각각 확인하세요.
+- `study`는 입력 검증과 표시 직후 공백 회귀입니다. `durability`는 별도 10분 시험입니다. 검증기가 직접 만든 16 MiB 파일과 메모리만 사용합니다. 첫 호출을 제외하고 완료 시간과 100회 메시지 왕복을 시점별로 기록합니다.
+- `cargo test --offline --locked --release --bin HackNyangBoost -- b21_profile --ignored --nocapture`로 구성 요소별 16회 비용을 봅니다. 새 열거를 지원하지 않을 때에는 기존 방식끼리 비교하므로 basic count를 확인하세요.
+
 ## 성능과 격리 시험
 
 AC 전원, C 여유 10 GiB 이상, 추가 일감 예상량 3배 이상, 가용 RAM 3 GiB 이상, 커밋 85% 이하, CPU 75% 이하를 먼저 확인합니다. 실제 작업이 바쁘면 합성 부하는 중지합니다. 한 번에 한 시험만 실행합니다. 기존 작업본과 배포 폴더를 시험 대상으로 넣지 마세요.
 
 - `evidence\desk.exe evidence\workload.exe M0`로 대조합니다. M4는 10회 연산, M4long은 60회 연산이며 동시 시작과 15ms 간격을 교차합니다. 1·3·5·6개 실행 단위의 동시 계산은 2개로 제한합니다.
-- 창 검증기의 M1에는 기준판, M2와 M3에는 개발판 EXE를 지정합니다. M3은 1천 개 합성 파일의 분석 도중 정밀 측정을 시작합니다. `paired`는 대조와 개발판 측정을 A/B/A′, B/A/B′ 순으로 교차합니다. `node scripts/results.js`로 각 세트 한 벌의 건수, 결과 해시와 응답을 확인합니다. 중복 데이터는 같은 검증에 섞지 않습니다.
+- 창 검증기의 M1에는 기준판, Mdev1에는 보존한 dev.1, M2와 M3에는 개발판 EXE를 지정합니다. M3은 1천 개 합성 파일의 분석 도중 정밀 측정을 시작합니다. `paired`는 대조와 개발판 측정을 A/B/A′, B/A/B′ 순으로 교차합니다. `node scripts/results.js`로 각 세트 한 벌의 건수, 결과 해시와 응답을 확인합니다. 중복 데이터는 같은 검증에 섞지 않습니다.
+- `rustc -O --edition 2024 scripts/slices.rs -o evidence/slices.exe` 후 `evidence\slices.exe`로 M5를 실행합니다. 각 조건에서 같은 64개 블록과 64개 짧은 요청을 처리합니다. 블록 전체가 끝날 때 응답하거나 첫 부분이 끝나면 응답하는 두 조건을 5회 교차합니다. 결과 두 값과 이벤트 수가 같아야 합니다.
 - `evidence\CompilePair.exe`는 두 라이브러리와 검증 프로그램만 포함한 임시 Rust 작업공간을 새로 만들고 오프라인에서 독립 빌드합니다. x64 Job Object에 빌드 트리 커밋 256 MiB 상한을 적용합니다.
 - `evidence\Quarantine.exe`는 경로 인수를 받지 않습니다. `--refusal-test`는 메타데이터를 변경하지 않고 여유 0·승인 재사용·세대 변경 거부를 검증합니다. 별도 모드 `--crash-test`는 자체 생성한 자식을 보류 직후 종료하고 감독 프로세스가 개체와 해시를 다시 확인한 뒤 복원합니다. 시험 도구가 같은 볼륨에 직접 만든 고정 크기 파일에 한해 이동·복구와 별도 제거를 검증합니다. 실패 증거는 자동으로 정리하지 않습니다.
