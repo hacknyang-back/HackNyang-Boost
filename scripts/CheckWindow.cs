@@ -220,6 +220,52 @@ class CheckWindow {
  }
  }
  }
+
+ [DllImport("kernel32.dll",SetLastError=true)]
+ static extern bool DeviceIoControl(SafeFileHandle h,uint code,ref ushort format,uint length,IntPtr data,uint capacity,out uint returned,IntPtr overlapped);
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+ static extern uint GetCompressedFileSize(string file,out uint high);
+ static void StorageEdge(){
+ var drive=new DriveInfo("C");
+ if(drive.DriveFormat!="NTFS"||drive.AvailableFreeSpace<10737418240L)throw new Exception("Requires NTFS and space");
+ string dir=Path.Combine(output,"ntfs");
+ if(!CreateDirectory(dir,IntPtr.Zero))throw new Exception("test directory");
+ var compressed=Path.Combine(dir,"own.bin");
+ using(var stream=new FileStream(compressed,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
+ byte[] block=Enumerable.Repeat((byte)42,65536).ToArray();
+ for(int i=0;i<16;i++)stream.Write(block,0,block.Length);
+ stream.Flush(true);
+ ushort format=1;uint returned;
+ // FSCTL_SET_COMPRESSION, on this newly created file only.
+ if(!DeviceIoControl(stream.SafeFileHandle,0x9c040,ref format,2,IntPtr.Zero,0,out returned,IntPtr.Zero))throw new System.ComponentModel.Win32Exception();
+ stream.Flush(true);
+ }
+ uint high;uint size=GetCompressedFileSize(compressed,out high);
+ Note("NTFS compressed bytes "+size);
+ if(size>=1048576||high!=0)throw new Exception("compressed fixture size");
+ if((File.GetAttributes(compressed)&FileAttributes.Compressed)==0)throw new Exception("compression missing");
+ Click(118);Click(119);WaitFor(125,3000);
+ SendMessage(GetDlgItem(w,125),12,IntPtr.Zero,dir);
+ Click(120);Thread.Sleep(450);Click(120);WaitFor(125,5000);
+ string line=Text().Split('\n').First(x=>x.Contains("고유 할당"));
+ Note(line);
+ if(!Text().Contains("선택 범위 완료 · 1개 파일")||!line.Contains("논리 1.00 MiB")||!line.Contains("고유 할당 "+(size/1048576.0).ToString("F2")+" MiB"))throw new Exception("compressed length");
+ var owned=new List<FileStream>();
+ try{
+ for(int i=0;i<3500;i++)owned.Add(new FileStream(Path.Combine(dir,"f"+i),FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite|FileShare.Delete,4096,FileOptions.DeleteOnClose));
+ Click(120);Thread.Sleep(450);Click(120);WaitFor(121,3000);
+ var timer=Stopwatch.StartNew();
+ while(!System.Text.RegularExpressions.Regex.IsMatch(Text(),@"[1-9]\d*개 확인")){
+ if(Ready(125)||timer.ElapsedMilliseconds>4000)throw new Exception("no intermediate sample");Thread.Sleep(25);
+ }
+ Click(121);Thread.Sleep(400);
+ if(!Text().Contains("직접 일시정지"))throw new Exception("pause");
+ owned.Add(new FileStream(Path.Combine(dir,"late"),FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite|FileShare.Delete,4096,FileOptions.DeleteOnClose));
+ Click(121);WaitFor(125,30000);
+ Note(Text().Split('\n').First(x=>x.Contains("개 파일")));
+ if(!Text().Contains("일부 집계")||!Text().Contains("비교하지 않습니다"))throw new Exception("changed scope accepted");
+ }finally{foreach(var f in owned)f.Dispose();}
+ }
  static void ScanTest(bool probe,int count){
  if(new DriveInfo("C").AvailableFreeSpace<10737418240L)throw new Exception("test space");
  var dir=Path.Combine(output,"scope");
@@ -542,7 +588,7 @@ class CheckWindow {
  }
  static int Main(string[] args){int result=Run(args);return Environment.ExitCode!=0?Environment.ExitCode:result;}
  static int Run(string[] args){
- if(args.Length!=3||!"locked keys minimized host earlyback signals design marks none isolated cycles starts quick three pages soak hour study durability M1 Mdev1 M2 M3 scan large paired scale-probe scale".Split(' ').Contains(args[2]))return 2;
+ if(args.Length!=3||!"locked keys minimized host earlyback signals design marks none isolated cycles starts quick three pages soak hour study durability M1 Mdev1 M2 M3 scan large paired storage-edge scale-probe scale".Split(' ').Contains(args[2]))return 2;
 SetProcessDpiAwarenessContext(new IntPtr(-4));
  Thread.CurrentThread.CurrentCulture=CultureInfo.InvariantCulture;
  output=Path.GetFullPath(args[0]);
@@ -555,7 +601,8 @@ SetProcessDpiAwarenessContext(new IntPtr(-4));
  Note(DateTime.UtcNow.ToString("o")+"  논리 CPU "+Environment.ProcessorCount);
  if(args[2]=="paired"){Paired(exe);return 0;}
  argsCycles=args[2]=="cycles";design=args[2]=="design";Start(exe);
- if(args[2]=="scale-probe"||args[2]=="scale"){ScaleTest(args[2]=="scale"?100000:256);}
+ if(args[2]=="storage-edge"){StorageEdge();}
+ else if(args[2]=="scale-probe"||args[2]=="scale"){ScaleTest(args[2]=="scale"?100000:256);}
  else if(args[2]=="scan"||args[2]=="M3"||args[2]=="large"){ScanTest(args[2]=="M3",args[2]=="large"?10000:1000);}else if(args[2]=="M1"||args[2]=="Mdev1"||args[2]=="M2"){
  Click(101);WaitFor(108,15000);Thread.Sleep(1500);
  Workload(args[2]);
