@@ -775,7 +775,7 @@ fn request_eco() -> &'static str {
 }
 #[cfg(test)]
 fn scan(path: PathBuf, deep: bool, busy: bool, save: bool) -> std::io::Result<Scan> {
-    scan_with_mode(path, deep, busy, save, false)
+    scan_with_mode(path, deep, busy, save, false, || {})
 }
 pub fn scan_with_mode(
     path: PathBuf,
@@ -783,6 +783,7 @@ pub fn scan_with_mode(
     busy: bool,
     save: bool,
     eco: bool,
+    notify: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<Scan> {
     let control = Arc::new(Control::default());
     control.busy.store(busy, Ordering::Release);
@@ -848,7 +849,9 @@ pub fn scan_with_mode(
             if save && w.out.complete() && !ctl.cancel.load(Ordering::Acquire) {
                 w.out.saved = Some(remember(&w.out));
             }
-            let _ = tx.send(w.out);
+            if tx.send(w.out).is_ok() {
+                notify();
+            }
         })?;
     Ok(Scan {
         control,
@@ -872,6 +875,17 @@ mod tests {
             ));
         fs::create_dir(&p).unwrap();
         p
+    }
+    #[test]
+    fn e08_wake_after_result() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job = scan_with_mode(folder(), false, false, false, false, move || {
+            tx.send(()).unwrap()
+        })
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert!(job.rx.try_recv().unwrap().complete());
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_err());
     }
     #[test]
     fn e05_age_and_env() {

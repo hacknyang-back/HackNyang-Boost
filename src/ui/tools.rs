@@ -863,12 +863,19 @@ impl State {
                         "삭제 대상 없음 · 취소 시 그때까지 확인한 범위만 표시합니다.".into()
                 } else {
                     t.planned = false;
+                    // A one-shot thread message has no path, handle or payload.
+                    // Timer 6 remains the fallback during a modal dialog.
+                    let thread =
+                        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
                     match storage::scan_with_mode(
                         path.into(),
                         t.deep,
                         s.watch.is_some() || t.launch.busy(),
                         t.save_history,
                         t.eco,
+                        move || unsafe {
+                            PostThreadMessageW(thread, SCAN_READY, 0, 0);
+                        },
                     ) {
                         Ok(scan) => {
                             t.eco = false;

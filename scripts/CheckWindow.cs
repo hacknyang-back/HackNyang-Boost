@@ -395,11 +395,11 @@ class CheckWindow {
 
  static void PairScan(string exe,string mode){
  bool old=mode=="scan-pair";
- var baseExe=mode=="eco"?exe:Path.GetFullPath(old?@"target\dev2\HackNyangBoost.exe":@"target\dev3\HackNyangBoost.exe");
+ var baseExe=mode=="eco"?exe:Path.GetFullPath(mode=="wake"?@"target\dev4a\HackNyangBoost.exe":old?@"target\dev2\HackNyangBoost.exe":@"target\dev3\HackNyangBoost.exe");
  if(mode!="eco"){
  using(var hash=System.Security.Cryptography.SHA256.Create())
  using(var file=File.OpenRead(baseExe))
- if(BitConverter.ToString(hash.ComputeHash(file)).Replace("-","")!=(old?"26D6C7BBCCE3125CD688AB3BC046462A3351B7153B70A74B9944821C031F453A":"9CAD207D1CDCDB658AC31CC5762961065D52B8E9CD9B1F51C7C415434B2C7CEB"))throw new Exception("baseline checksum");
+ if(BitConverter.ToString(hash.ComputeHash(file)).Replace("-","")!=(mode=="wake"?"185CB0060CD9BA88561FF79D3E4897910B2F3B6B3089372BD90B60EA195DECAA":old?"26D6C7BBCCE3125CD688AB3BC046462A3351B7153B70A74B9944821C031F453A":"9CAD207D1CDCDB658AC31CC5762961065D52B8E9CD9B1F51C7C415434B2C7CEB"))throw new Exception("baseline checksum");
  }
  if(new DriveInfo("C").AvailableFreeSpace<10737418240L)throw new Exception("budget");
  var dir=Path.Combine(output,"scope");if(!CreateDirectory(dir,IntPtr.Zero))throw new Exception("new directory");
@@ -440,6 +440,8 @@ class CheckWindow {
   timer.Stop();p.Refresh();double used=(p.TotalProcessorTime-cpu).TotalMilliseconds;
   if(!GetProcessIoCounters(p.Handle,out last))throw new Exception("io after");
   var text=Text();var sizes=text.Split('\n').First(x=>x.Contains("고유 할당"));
+   var timing=text.Split('\n').FirstOrDefault(x=>x.Contains("일시정지·양보 대기"));
+   if(timing!=null)Note("worker "+r+" "+k+" "+(test?"B":"A")+" "+timing.Trim());
   Note(text.Split('\n').First(x=>x.Contains("개 파일"))+" "+sizes+" events="+events.Count);
   if(mode=="eco"){
     if(test){Note(text.Split('\n').First(x=>x.Contains("이 검사만 절전 양보")));if(!text.Contains("EcoQoS 요청 확인"))throw new Exception("policy unverified");}
@@ -739,7 +741,7 @@ class CheckWindow {
  }
  static int Main(string[] args){int result=Run(args);return Environment.ExitCode!=0?Environment.ExitCode:result;}
  static int Run(string[] args){
- if(args.Length!=3||!"locked keys minimized host earlyback signals design marks none isolated cycles starts quick exercise admission three personal pages soak hour study durability M1 Mdev1 M2 M3 scan large paired scan-pair scan3 eco storage-edge scale-probe scale".Split(' ').Contains(args[2]))return 2;
+ if(args.Length!=3||!"locked keys minimized host earlyback signals design marks none isolated cycles starts quick exercise admission three personal pages soak hour study durability M1 Mdev1 M2 M3 scan large paired scan-pair scan3 eco wake storage-edge scale-probe scale".Split(' ').Contains(args[2]))return 2;
 SetProcessDpiAwarenessContext(new IntPtr(-4));
  Thread.CurrentThread.CurrentCulture=CultureInfo.InvariantCulture;
  output=Path.GetFullPath(args[0]);
@@ -750,7 +752,7 @@ SetProcessDpiAwarenessContext(new IntPtr(-4));
  using(log=new StreamWriter(Path.Combine(output,"run.txt"),false,Encoding.UTF8)){
  try{
  Note(DateTime.UtcNow.ToString("o")+"  논리 CPU "+Environment.ProcessorCount);
- if(args[2]=="scan-pair"||args[2]=="scan3"||args[2]=="eco"){PairScan(exe,args[2]);return 0;}
+ if(args[2]=="scan-pair"||args[2]=="scan3"||args[2]=="eco"||args[2]=="wake"){PairScan(exe,args[2]);return 0;}
  if(args[2]=="paired"){Paired(exe);return 0;}
  argsCycles=args[2]=="cycles";design=args[2]=="design";Start(exe);
  if(args[2]=="exercise"||args[2]=="admission"){Exercise(args[2]=="admission");}

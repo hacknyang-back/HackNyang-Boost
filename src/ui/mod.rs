@@ -24,6 +24,7 @@ mod tools;
 mod tune;
 use tools::{ALIAS, INPUT, WORK};
 mod paint;
+const SCAN_READY: u32 = WM_APP + 41;
 const MORE: i32 = 117;
 const START: i32 = 101;
 const STOP: i32 = 102;
@@ -1097,6 +1098,16 @@ pub fn run() {
         UpdateWindow(w);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.hwnd.is_null() && msg.message == SCAN_READY {
+                STATE.with(|s| {
+                    if let Ok(mut a) = s.try_borrow_mut()
+                        && a.tools.scan.is_some()
+                    {
+                        a.tool_tick(w);
+                    }
+                });
+                continue;
+            }
             if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
                 SendMessageW(w, WM_COMMAND, 2, 0);
                 continue;
