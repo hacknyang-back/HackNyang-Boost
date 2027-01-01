@@ -253,6 +253,22 @@ impl ResultSet {
                 self.when - p.when,
                 delta / 1048576.
             );
+            if let Some((i, growth)) = self
+                .by
+                .iter()
+                .zip(p.by.iter())
+                .enumerate()
+                .filter_map(|(i, (&new, &old))| Some((i, new.checked_sub(old)?)))
+                .max_by_key(|x| x.1)
+                .filter(|x| x.1 > 0)
+            {
+                let _ = writeln!(
+                    s,
+                    "먼저 확인할 범주  {}  +{:.2} MiB · 증가량은 삭제 가능량과 다릅니다.",
+                    CATEGORIES[i],
+                    mib(growth)
+                );
+            }
             if self.seconds.max(p.seconds) <= 30
                 && self.when - p.when >= self.seconds
                 && let (Some(a), Some(b)) = (p.free, self.free)
@@ -313,6 +329,7 @@ struct Worker<'a> {
     previous_free: Option<u64>,
     check: Instant,
     blocked: bool,
+    slice: Instant,
 }
 fn powered() -> bool {
     let mut a = SYSTEM_POWER_STATUS::default();
@@ -356,6 +373,10 @@ impl Worker<'_> {
         self.ticks += 1;
         if self.ticks.is_multiple_of(64) {
             thread::sleep(Duration::from_millis(5));
+            self.slice = Instant::now();
+        } else if self.slice.elapsed() >= Duration::from_millis(4) {
+            thread::yield_now();
+            self.slice = Instant::now();
         }
         self.ticks <= 250000
     }
@@ -551,6 +572,7 @@ pub fn scan(path: PathBuf, deep: bool, busy: bool, save: bool) -> std::io::Resul
                 previous_free: None,
                 check: start - Duration::from_secs(2),
                 blocked: true,
+                slice: start,
             };
             if w.step()
                 && let Some(dir) = root(&path)

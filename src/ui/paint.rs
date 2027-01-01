@@ -257,6 +257,9 @@ impl Canvas {
         self.fill([45, 126, 662, 1], LINE);
         self.fill([45, 429, 662, 1], LINE);
         let note = match state.page {
+            Page::Effect => {
+                "실제 동작은 직접 결정하세요. 이 창의 기록은 공유 요약에 포함되지 않습니다."
+            }
             Page::Work if state.tools.session.watch.is_some() => {
                 "사용자가 시작한 관찰입니다. 처음으로 돌아가도 계속합니다."
             }
@@ -323,7 +326,17 @@ pub(super) fn window(w: HWND) {
                     dc: temp,
                     s: scale(w),
                 };
-                c.body(&a);
+                if a.page == Page::Active
+                    && r.left >= c.px(59)
+                    && r.top >= c.px(164)
+                    && r.right <= c.px(437)
+                    && r.bottom <= c.px(311)
+                {
+                    c.fill([58, 163, 380, 150], BG);
+                    layout::countdown(&c, &a);
+                } else {
+                    c.body(&a);
+                }
                 BitBlt(
                     dc, r.left, r.top, width, height, temp, r.left, r.top, SRCCOPY,
                 );

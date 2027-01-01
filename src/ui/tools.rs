@@ -28,6 +28,7 @@ pub(super) struct Tools {
     path: String,
     planned: bool,
     storage_text: String,
+    progress: Option<(&'static str, usize)>,
     previous: Option<storage::ResultSet>,
     seen: [u8; 9],
     last_click: Option<(Page, i32, Instant)>,
@@ -72,6 +73,7 @@ impl Tools {
         let mut update = self.session.poll();
         self.busy(measure);
         if let Some(scan) = &self.scan {
+            /* worker reports only transitions and file count */
             let ctl = &scan.control;
             match scan.rx.try_recv() {
                 Ok(mut r) => {
@@ -103,14 +105,23 @@ impl Tools {
                         "취소 요청 · 작업자 종료 확인 중"
                     } else if ctl.manual.load(Acquire) {
                         "직접 일시정지"
+                    } else if self.hidden {
+                        "창이 숨겨져 분석만 양보 요청"
+                    } else if measure {
+                        "1분 측정에 양보 요청"
+                    } else if ctl.busy.load(Acquire) {
+                        "작업 안정 또는 수집 지연 해소까지 양보 요청"
                     } else if ctl.waiting.load(Acquire) {
-                        "양보 중 · 측정, 부하, 여유, 전원 또는 표본 확인 중 (90초 한도)"
+                        "양보 중 · 전원·메모리·C 여유 확인 중 (90초 한도)"
                     } else {
                         "분석 중"
                     };
-                    let text = format!("{msg} · {}개 확인", ctl.count.load(Acquire));
-                    update |= text != self.storage_text;
-                    self.storage_text = text;
+                    let n = ctl.count.load(Acquire);
+                    if self.progress != Some((msg, n)) {
+                        self.progress = Some((msg, n));
+                        self.storage_text = format!("{msg} · {n}개 확인 · 자동 대기 최대 90초");
+                        update = true
+                    }
                 }
             }
         }
@@ -122,6 +133,7 @@ impl State {
         let tools = &self.tools;
         let session = &tools.session;
         match self.page {
+            Page::Effect => session.study.text(session.watch.is_some()),
             Page::Space => {
                 let depth = if tools.deep {
                     "하위 32단계까지"
@@ -163,6 +175,21 @@ impl State {
                     session.gate.hint(),
                     t.message
                 );
+                if let Some(latest) = session.recent.back() {
+                    if session.gate.state != Load::Clear {
+                        s.push_str(&crate::collect::pulse::describe(
+                            session.recent.iter().filter(|v| v.at > latest.at - 15.),
+                        ));
+                    }
+                    let queue = latest
+                        .activity
+                        .queue
+                        .map_or_else(|| "미확인".into(), |n| n.to_string());
+                    let _ = writeln!(
+                        s,
+                        "현재 CPU 대기 {queue} · 논리 CPU 포화나 느린 I/O가 보이면 다시 기다립니다."
+                    );
+                }
                 s.push_str("처음 요청한 시각부터 직접 시작과 완료를 표시합니다. 완료까지의 시간에 대기도 포함해요. 한 번에 한 조건만 바꿔 보세요.\n");
                 for r in &t.results {
                     let _ = writeln!(s, "\n{r}");
@@ -223,7 +250,7 @@ impl State {
                     )
                 } else {
                     format!(
-                        "{}\n\n하던 일은 그대로 두세요. 10분 또는 30분 동안 함께 바빠지는 작업을 확인해요.\n\n  1   먼저 아래에서 관찰 시간을 고르세요.\n  2   끊길 때 표시하면 더 자주 살펴봅니다.\n  3   새 작업을 시작하기 전 ‘다음 작업’을 눌러 보세요.\n\n관찰할 그룹 {}개 · 실행 중인 앱이나 VM을 조작하지 않습니다.\n\n공간이 줄었다면 ‘저장소’에서 폴더별 변화를 확인하세요.",
+                        "{}\n\n하던 일은 그대로 두세요. 10분, 30분 또는 60분 동안 함께 바빠지는 작업을 확인해요.\n조치 전후를 비교하려면 30분 이상을 고르고 ‘효과 비교’를 여세요.\n\n  1   먼저 아래에서 관찰 시간을 고르세요.\n  2   끊길 때 표시하면 더 자주 살펴봅니다.\n  3   새 작업을 시작하기 전 ‘다음 작업’을 눌러 보세요.\n\n관찰할 그룹 {}개 · 실행 중인 앱이나 VM을 조작하지 않습니다.\n\n공간이 줄었다면 ‘저장소’에서 폴더별 변화를 확인하세요.",
                         session.note,
                         tools.selected.count_ones()
                     )
@@ -247,6 +274,23 @@ impl State {
             },
         )];
         match self.page {
+            Page::Effect => {
+                if t.session.watch.is_some() && !t.session.study.started() {
+                    v.push((A, "조치 표시"));
+                }
+                v.extend([
+                    (B, "시점 변경"),
+                    (
+                        C,
+                        if t.session.study.confirmed {
+                            "조건 해제"
+                        } else {
+                            "동일 조건 확인"
+                        },
+                    ),
+                    (F, "수치 입력"),
+                ]);
+            }
             Page::Space => {
                 if let Some(s) = &t.scan {
                     v.extend([
@@ -325,9 +369,17 @@ impl State {
                 v.push((A, "저장소"));
                 v.push((B, "그룹 선택"));
                 if t.session.watch.is_some() {
-                    v.extend([(C, "관찰 중지"), (E, "끊김 표시"), (F, "다음 작업")]);
+                    v.extend([
+                        (C, "관찰 중지"),
+                        (D, "효과 비교"),
+                        (E, "끊김 표시"),
+                        (F, "다음 작업"),
+                    ]);
                 } else {
-                    v.extend([(C, "10분 관찰"), (D, "30분 관찰")]);
+                    v.extend([(C, "10분 관찰"), (D, "30분 관찰"), (E, "60분 관찰")]);
+                    if t.session.study.started() {
+                        v.push((F, "비교 결과"));
+                    }
                 }
             }
         }
@@ -347,7 +399,7 @@ impl State {
             self.font = font;
         }
         caption(field, &self.tools_text().replace('\n', "\r\n"));
-        let groups = self.page == Page::Groups;
+        let groups = matches!(self.page, Page::Groups | Page::Effect);
         place(
             w,
             EDIT,
@@ -357,7 +409,28 @@ impl State {
             if input || groups { 232 } else { 282 },
         );
         if groups {
-            caption(child(w, ALIAS), &self.tools.aliases[self.tools.idx]);
+            let effect = self.page == Page::Effect;
+            unsafe {
+                SendMessageW(
+                    child(w, ALIAS),
+                    EM_SETCUEBANNER,
+                    1,
+                    wide(if effect {
+                        "완료 초   건수   복귀 ms   입력 지연 ms"
+                    } else {
+                        "선택한 그룹의 별칭 · 이 창에서만 사용"
+                    })
+                    .as_ptr() as isize,
+                );
+            }
+            caption(
+                child(w, ALIAS),
+                if effect {
+                    ""
+                } else {
+                    &self.tools.aliases[self.tools.idx]
+                },
+            );
             place(w, ALIAS, 45, 380, 662, 34);
         }
         if input {
@@ -371,7 +444,16 @@ impl State {
         }
         self.update(w);
         unsafe {
-            SetFocus(child(w, if input { INPUT } else { buttons[1].0 }));
+            SetFocus(child(
+                w,
+                if input {
+                    INPUT
+                } else if self.page == Page::Effect {
+                    ALIAS
+                } else {
+                    buttons[1].0
+                },
+            ));
         }
     }
     pub(super) fn tool_tick(&mut self, w: HWND) {
@@ -395,11 +477,14 @@ impl State {
             self.show(w, Page::Work);
             return;
         }
-        if !matches!(self.page, Page::Work | Page::Task | Page::Space) {
+        if !matches!(
+            self.page,
+            Page::Work | Page::Effect | Page::Task | Page::Space
+        ) {
             return;
         }
         if (self.page == Page::Space && before.0 != after.0)
-            || (self.page == Page::Work && before.1 != after.1)
+            || (matches!(self.page, Page::Work | Page::Effect) && before.1 != after.1)
             || (self.page == Page::Task && before.2 != after.2)
         {
             self.show(w, self.page)
@@ -434,7 +519,7 @@ impl State {
         let now = Instant::now();
         if matches!(
             (page, id),
-            (Page::Task, D | E | F) | (Page::Work, C | D) | (Page::Space, B)
+            (Page::Task, D | E | F) | (Page::Work, C | D | E) | (Page::Space, B)
         ) && t
             .last_click
             .is_some_and(|(p, i, v)| p == page && i == id && v.elapsed().as_millis() < 350)
@@ -456,8 +541,46 @@ impl State {
                 return;
             }
             (Page::Work, C) if s.watch.is_some() => s.stop(),
-            (Page::Work, C | D) => {
-                let n = if id == C { 10 } else { 30 };
+            (Page::Work, D) if s.watch.is_some() => {
+                self.show(w, Page::Effect);
+                return;
+            }
+            (Page::Work, F) if s.watch.is_none() => {
+                self.show(w, Page::Effect);
+                return;
+            }
+            (Page::Effect, A) => {
+                if let Some(a) = &s.watch {
+                    s.study.begin(
+                        s.recent.back(),
+                        a.start.elapsed().as_secs_f64(),
+                        a.end.saturating_duration_since(now).as_secs(),
+                        t.selected,
+                    );
+                    if s.study.started() {
+                        let _ = a.tx.try_send(Command::Mark);
+                    }
+                }
+            }
+            (Page::Effect, B) => {
+                s.study.index = (s.study.index + 1) % 5;
+            }
+            (Page::Effect, C) => {
+                s.study.confirmed = !s.study.confirmed;
+            }
+            (Page::Effect, F) => {
+                let mut buf = [0u16; 33];
+                let n = unsafe { GetWindowTextW(child(w, ALIAS), buf.as_mut_ptr(), 33) };
+                s.study.set(&String::from_utf16_lossy(&buf[..n as usize]));
+            }
+            (Page::Work, C | D | E) if s.watch.is_none() => {
+                let n = if id == C {
+                    10
+                } else if id == D {
+                    30
+                } else {
+                    60
+                };
                 match watch::Watch::start(n) {
                     Ok(watch) => {
                         let task = std::mem::take(&mut s.task);
@@ -559,6 +682,7 @@ impl State {
                     t.planned = false;
                     match storage::scan(path.into(), t.deep, s.watch.is_some(), t.save_history) {
                         Ok(scan) => {
+                            t.progress = None;
                             t.scan = Some(scan);
                             t.storage_text = "분석 준비 중".into()
                         }

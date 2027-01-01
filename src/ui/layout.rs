@@ -58,15 +58,7 @@ pub(super) fn screen(c: &Canvas, s: &State) {
         Page::Active => {
             c.fill([449, 111, 1, 221], LINE);
             c.label([69, 135, 360, 29], 16, true, ACCENT, DT_CENTER, "남은 시간");
-            c.label(
-                [66, 169, 365, 108],
-                85,
-                true,
-                INK,
-                DT_CENTER,
-                &format!("{}초", s.remaining),
-            );
-            progress(c, s, [85, 298, 330, 5]);
+            countdown(c, s);
             c.txt(
                 [481, 114, 208, 36],
                 19,
@@ -206,6 +198,17 @@ fn results(r: &Report) -> String {
         r.run.marks.len(),
         r.valid
     )
+}
+pub(super) fn countdown(c: &Canvas, s: &State) {
+    c.label(
+        [66, 169, 365, 108],
+        85,
+        true,
+        INK,
+        DT_CENTER,
+        &format!("{}초", s.remaining),
+    );
+    progress(c, s, [85, 298, 330, 5]);
 }
 fn progress(c: &Canvas, s: &State, [x, y, w, h]: [i32; 4]) {
     let elapsed = (SECONDS - s.remaining) as i32;

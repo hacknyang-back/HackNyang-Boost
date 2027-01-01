@@ -81,6 +81,7 @@ enum Page {
     #[default]
     Home,
     Work,
+    Effect,
     Space,
     Groups,
     Task,
@@ -144,6 +145,7 @@ impl State {
             Page::Consent => "한 항목만 최종 확인".into(),
             Page::Compare => "최근 세 회차 비교".into(),
             Page::Home => "1분 진단".into(),
+            Page::Effect => "조치 후 10분 · 변화 비교".into(),
             Page::Work => "작업 중 지켜보기".into(),
             Page::Space => "정리냥  ·  저장 공간".into(),
             Page::Task => "다음 작업을 언제 시작할까요?".into(),
@@ -181,12 +183,15 @@ impl State {
             for i in START..=ALIAS {
                 ShowWindow(child(w, i), SW_HIDE);
             }
-            if matches!(page, Page::Work | Page::Space | Page::Groups | Page::Task) {
+            if matches!(
+                page,
+                Page::Work | Page::Effect | Page::Space | Page::Groups | Page::Task
+            ) {
                 self.tool_view(w);
                 return;
             }
             let focus = match page {
-                Page::Work | Page::Space | Page::Groups | Page::Task => return,
+                Page::Work | Page::Effect | Page::Space | Page::Groups | Page::Task => return,
                 Page::Host if self.overview.is_some() && !self.expanded => {
                     caption(
                         child(w, BACK),
@@ -346,7 +351,9 @@ impl State {
             return;
         }
         match (self.page, id) {
-            (Page::Work | Page::Space | Page::Task | Page::Groups, _) => self.tool_command(w, id),
+            (Page::Work | Page::Effect | Page::Space | Page::Task | Page::Groups, _) => {
+                self.tool_command(w, id)
+            }
             (Page::Home | Page::Why, WORK) => self.show(w, Page::Work),
             (Page::Home, POWER) => self.review(w, ""),
             (Page::Power, BACK | 2) => self.show(w, Page::Home),
@@ -878,7 +885,10 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                                     a.quick = Some(crate::collect::Quick::start());
                                     SetTimer(w, 4, 1050, None);
                                 }
-                                if matches!(a.page, Page::Work | Page::Space | Page::Task) {
+                                if matches!(
+                                    a.page,
+                                    Page::Work | Page::Effect | Page::Space | Page::Task
+                                ) {
                                     let p = a.page;
                                     a.show(w, p)
                                 }
