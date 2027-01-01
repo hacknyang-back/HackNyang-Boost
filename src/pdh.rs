@@ -117,14 +117,15 @@ type Values = BTreeMap<String, Reading<(u64, u64)>>;
 pub struct Query {
     q: Reading<PDH_HQUERY>,
     disk: [Counter; 5],
-    processes: [Counter; 3],
+
     queue: Counter,
     pages: [Counter; 2],
     bases: [Reading<f64>; 2],
-    ids: BTreeMap<String, u32>,
 }
 pub struct Raw {
+    bases: [Reading<f64>; 2],
     disks: [Reading<Values>; 5],
+    #[cfg(test)]
     processes: [Reading<Values>; 3],
     queue: Reading<u64>,
     pages: [Reading<u64>; 2],
@@ -148,18 +149,14 @@ impl Query {
         .map(|s| Counter::open(q.clone(), &format!(r"\PhysicalDisk(*)\{s}")));
         let pages = ["Pages Input/sec", "Pages Output/sec"]
             .map(|s| Counter::open(q.clone(), &format!(r"\Memory\{s}")));
-        let processes = ["ID Process", "Elapsed Time", "% Processor Time"]
-            .map(|name| Counter::open(q.clone(), &format!(r"\Process(*)\{name}")));
         let queue = Counter::open(q.clone(), r"\System\Processor Queue Length");
         let bases = [disk[0].base(), disk[1].base()];
         Self {
             q,
             disk,
-            processes,
             queue,
             pages,
             bases,
-            ids: BTreeMap::new(),
         }
     }
     pub fn sample(&self) -> Raw {
@@ -168,10 +165,9 @@ impl Query {
             if s == 0 { Ok(()) } else { Err(error(s)) }
         });
         Raw {
-            processes: self
-                .processes
-                .each_ref()
-                .map(|c| ok.clone().and_then(|_| c.array(false))),
+            bases: self.bases.clone(),
+            #[cfg(test)]
+            processes: std::array::from_fn(|_| Err("도구 스냅샷 사용".into())),
             queue: ok.clone().and_then(|_| self.queue.single()),
             disks: self
                 .disk
@@ -183,7 +179,7 @@ impl Query {
                 .map(|c| ok.clone().and_then(|_| c.single())),
         }
     }
-    pub fn disks(&mut self, a: &Raw, b: &Raw, dt: f64) -> Reading<BTreeMap<u32, Disk>> {
+    pub fn disks(a: &Raw, b: &Raw, dt: f64) -> Reading<BTreeMap<u32, Disk>> {
         let names: BTreeSet<_> = a
             .disks
             .iter()
@@ -207,7 +203,7 @@ impl Query {
             else {
                 continue;
             };
-            let id = *self.ids.entry(name.clone()).or_insert(next);
+            let id = next;
             let pair = |r: &Raw, i: usize| {
                 r.disks[i]
                     .as_ref()
@@ -225,7 +221,7 @@ impl Query {
                 let (ticks, count) = diff(i)?;
                 Ok(Io {
                     count,
-                    millis: ticks as f64 * 1000. / self.bases[i].clone()?,
+                    millis: ticks as f64 * 1000. / b.bases[i].clone()?,
                 })
             };
             let queue = diff(2).and_then(|(x, y)| {
@@ -259,6 +255,9 @@ fn family(name: &str) -> Option<usize> {
     }
 }
 impl Raw {
+    pub fn present(&self) -> bool {
+        self.disks.iter().any(Result::is_ok)
+    }
     pub fn changed(&self, other: &Self) -> bool {
         self.disks
             .iter()
@@ -269,6 +268,10 @@ impl Raw {
                 _ => true,
             })
     }
+    pub fn queue(&self) -> Option<u64> {
+        self.queue.clone().ok()
+    }
+    #[cfg(test)]
     fn group(&self) -> Option<BTreeMap<(u64, u64), (usize, u64)>> {
         let [pid, created, busy] = &self.processes;
         let mut map = BTreeMap::new();
@@ -282,6 +285,7 @@ impl Raw {
         }
         Some(map)
     }
+    #[cfg(test)]
     pub fn activity(&self, b: &Raw, dt: f64, logical: u32) -> Activity {
         let mut result = Activity {
             queue: b.queue.clone().ok(),
@@ -314,6 +318,67 @@ impl Drop for Query {
     }
 }
 
+// The Windows counter provider can block during initialization. Keep QPC/CPU,
+// memory and process collection independent of that provider. One outstanding
+// request per process. A late reply belongs only to the requesting sample.
+type Request = (std::time::Instant, std::sync::mpsc::SyncSender<Raw>);
+static PROVIDER: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Request>>> =
+    std::sync::Mutex::new(None);
+impl Raw {
+    pub fn capture() -> Self {
+        use std::{
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+        let missing = || {
+            let error = || "성능 카운터 준비 중 또는 시간 초과".to_string();
+            Raw {
+                queue: Err(error()),
+                disks: std::array::from_fn(|_| Err(error())),
+                pages: std::array::from_fn(|_| Err(error())),
+                bases: std::array::from_fn(|_| Err(error())),
+                #[cfg(test)]
+                processes: std::array::from_fn(|_| Err(error())),
+            }
+        };
+        let Ok(mut provider) = PROVIDER.try_lock() else {
+            return missing();
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut request = (Instant::now(), tx);
+        if let Some(p) = provider.as_ref() {
+            match p.try_send(request) {
+                Ok(()) => {
+                    drop(provider);
+                    return rx
+                        .recv_timeout(Duration::from_millis(24))
+                        .unwrap_or_else(|_| missing());
+                }
+                Err(mpsc::TrySendError::Full(_)) => return missing(),
+                Err(mpsc::TrySendError::Disconnected(r)) => request = r,
+            }
+        }
+        let (send, receive) = mpsc::sync_channel::<Request>(1);
+        let _ = send.try_send(request);
+        if std::thread::Builder::new()
+            .name("디스크와 페이지".into())
+            .spawn(move || {
+                let q = Query::new();
+                while let Ok((start, reply)) = receive.recv_timeout(Duration::from_secs(7)) {
+                    if start.elapsed() <= Duration::from_millis(20) {
+                        let _ = reply.send(q.sample());
+                    }
+                }
+            })
+            .is_ok()
+        {
+            *provider = Some(send);
+        }
+        drop(provider);
+        rx.recv_timeout(Duration::from_millis(24))
+            .unwrap_or_else(|_| missing())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +390,7 @@ mod tests {
             ]))
         };
         Raw {
+            bases: [Ok(1.), Ok(1.)],
             disks: std::array::from_fn(|_| Err("없음".into())),
             pages: [Ok(0), Ok(0)],
             queue: Ok(1),

@@ -59,6 +59,7 @@ pub struct App {
 }
 #[derive(Debug, Default)]
 pub struct Apps {
+    pub book: crate::ledger::Book,
     pub top: Vec<App>,
     pub denied: usize,
     pub failed: usize,
