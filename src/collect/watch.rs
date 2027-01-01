@@ -12,7 +12,7 @@ pub enum Load {
 }
 
 pub fn load(f: &Frame) -> Load {
-    if f.gap.is_some() {
+    if f.gap.is_some() || f.cost > 50. {
         return Load::Unknown;
     }
     let (Ok(c), Ok(m), Some(q), Ok(ds), Ok(p)) =
@@ -38,6 +38,15 @@ pub fn load(f: &Frame) -> Load {
         || io
     {
         Load::Busy
+    } else if c.cores.iter().any(|v| *v >= 95.)
+        || q >= 2
+        || m.avail < m.total * 0.1
+        || ds.values().any(|d| {
+            d.both()
+                .is_some_and(|io| io.count > 0 && io.millis >= 20. * io.count as f64)
+        })
+    {
+        Load::Unknown
     } else if c.total < 80. && m.commit < m.limit * 0.9 && m.avail >= m.total * 0.1 {
         Load::Clear
     } else {
@@ -113,6 +122,9 @@ impl Drop for Watch {
         let _ = self.tx.try_send(Command::Stop);
     }
 }
+fn mark_deadline(prev: Instant, now: Instant, target: Instant) -> Instant {
+    target.min(now.max(prev + Duration::from_secs(1)))
+}
 impl Watch {
     pub fn start(minutes: u64) -> std::io::Result<Self> {
         let (tx, cmd) = mpsc::sync_channel(4);
@@ -126,45 +138,59 @@ impl Watch {
             .spawn(move || {
                 let n = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
                 let mut prev = Snapshot::sample(n, false);
-                let start = prev.at;
+                let start = begin;
+                let finish = prev.at + Duration::from_secs(minutes * 60);
                 let mut gate = Gate::default();
                 let mut changed = false;
                 let mut last_sent = true;
-                while Instant::now() < end && !flag.load(Ordering::Acquire) {
-                    let mut step = if gate.fine { 1 } else { 4 };
-                    {
-                        let target = (prev.at + Duration::from_secs(step)).min(end);
-                        match cmd.recv_timeout(target.saturating_duration_since(Instant::now())) {
+                while prev.at < finish && !flag.load(Ordering::Acquire) {
+                    let mut target =
+                        (prev.at + Duration::from_secs(if gate.fine { 1 } else { 4 })).min(finish);
+                    loop {
+                        if flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if finish.saturating_duration_since(target) < Duration::from_millis(650) {
+                            target = finish;
+                        }
+                        let now = Instant::now();
+                        if now >= target {
+                            break;
+                        }
+                        match cmd.recv_timeout(target - now) {
                             Ok(Command::Mark) => {
                                 gate.fine = gate.cooldown == 0.;
                                 gate.stable = 0.;
+                                target = mark_deadline(prev.at, now, target);
                             }
-                            Ok(Command::Device) => {
-                                changed = true;
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => (),
+                            Ok(Command::Device) => changed = true,
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
                             _ => return,
                         }
                     }
-                    if Instant::now() >= end || flag.load(Ordering::Acquire) {
+                    if flag.load(Ordering::Acquire) {
                         return;
                     }
                     let curr = Snapshot::sample(n, false);
                     let dt = curr.at.duration_since(prev.at).as_secs_f64();
-                    if dt < 0.65 {
-                        step = 0
-                    }
                     let gap = if changed
-                        || !last_sent
-                        || step == 0
-                        || dt > step as f64 + 0.5
-                        || prev.disk.changed(&curr.disk)
-                        || curr
-                            .wall
-                            .duration_since(prev.wall)
-                            .map_or(true, |v| (v.as_secs_f64() - dt).abs() > 0.5)
+                        || (prev.disk.present()
+                            && curr.disk.present()
+                            && prev.disk.changed(&curr.disk))
                     {
-                        Some("공백 또는 장치 변경".into())
+                        Some("장치 변경 또는 절전 알림".into())
+                    } else if !last_sent {
+                        Some("화면 처리 지연 · 표본 누락".into())
+                    } else if curr
+                        .wall
+                        .duration_since(prev.wall)
+                        .map_or(true, |v| (v.as_secs_f64() - dt).abs() > 0.5)
+                    {
+                        Some("시계 변동 또는 절전".into())
+                    } else if dt < 0.65
+                        || curr.at.saturating_duration_since(target).as_millis() > 500
+                    {
+                        Some("수집 시작 지연 또는 간격 이상".into())
                     } else {
                         None
                     };
@@ -219,6 +245,10 @@ pub struct Session {
     pub note: String,
     pub last: Option<Instant>,
     pub interruptions: usize,
+    pub valid_seconds: f64,
+    pub missing: usize,
+    pub gap_note: String,
+    pub study: super::effect::Study,
 }
 impl Session {
     pub fn stop(&mut self) {
@@ -233,6 +263,15 @@ impl Session {
             match w.rx.try_recv() {
                 Ok(f) => {
                     let load = load(&f);
+                    self.study.observe(&f);
+                    if f.disks.as_ref().map_or(true, |d| {
+                        d.is_empty() || d.values().any(|x| x.both().is_none())
+                    }) || f.pages_in.is_err()
+                        || f.pages_out.is_err()
+                        || f.activity.queue.is_none()
+                    {
+                        self.missing += 1;
+                    }
                     self.gate.update(load, f.dt);
                     if self
                         .marked_at
@@ -247,6 +286,9 @@ impl Session {
                     }
                     if f.gap.is_some() {
                         self.interruptions += 1;
+                        self.gap_note = f.gap.clone().unwrap_or_default();
+                    } else {
+                        self.valid_seconds += f.dt;
                     }
                     self.task
                         .tick(Instant::now(), self.gate.state, f.gap.is_some());
@@ -264,9 +306,9 @@ impl Session {
                         update = true;
                         self.gate = Gate::default()
                     }
-                    let old = self.task.message.clone();
+                    let old = (self.task.ready, self.task.active());
                     self.task.tick(Instant::now(), self.gate.state, stale);
-                    return update || self.task.message != old;
+                    return update || (self.task.ready, self.task.active()) != old;
                 }
                 Err(_) => {
                     self.stop();
@@ -288,10 +330,21 @@ impl Session {
         };
         let _ = writeln!(
             s,
-            "표시 {}회 · {}표본 (짧은 간격 {}개) · 공백 {}개 · 최근 120초만 유지",
-            self.marks, self.samples, self.fine, self.interruptions
+            "표시 {}회 · {}표본 (짧은 간격 {}개) · 공백 {}개 · 유효 {:.2}초 · 카운터 불완전 {}개",
+            self.marks,
+            self.samples,
+            self.fine,
+            self.interruptions,
+            self.valid_seconds,
+            self.missing
         );
-        if let Some(at) = self.marked_at {
+        if !self.gap_note.is_empty() {
+            let _ = writeln!(s, "최근 공백 · {}", self.gap_note);
+        }
+        if let Some(at) = self
+            .marked_at
+            .filter(|&t| self.recent.back().is_none_or(|f| f.at - t < 120.))
+        {
             let _ = writeln!(
                 s,
                 "최근 표시 +{at:.1}초{} ",
@@ -301,6 +354,17 @@ impl Session {
                     ""
                 }
             );
+            if self.recent.back().is_some_and(|f| f.at - at < 120.) {
+                s.push_str(&super::pulse::describe(
+                    self.recent
+                        .iter()
+                        .filter(|f| f.at > at - 10. && f.at <= at + 5.),
+                ));
+            }
+        } else if let Some(f) = self.recent.back() {
+            s.push_str(&super::pulse::describe(
+                self.recent.iter().filter(|v| v.at > f.at - 15.),
+            ));
         }
         if let Some(f) = self.recent.back() {
             s.push_str(&frame_text(f, selected));
@@ -433,6 +497,15 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn c01_no_short_interval_on_mark() {
+        let a = Instant::now();
+        let end = a + Duration::from_secs(4);
+        for ms in [0, 5, 600, 799, 1200, 3999] {
+            let t = mark_deadline(a, a + Duration::from_millis(ms), end);
+            assert!(t >= a + Duration::from_secs(1) && t <= end);
+        }
+    }
     #[test]
     fn b14_transition() {
         let mut g = Gate::default();

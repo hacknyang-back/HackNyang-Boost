@@ -203,6 +203,12 @@ fn overlap(run: &Run) -> String {
     let frames = by_slot(run);
     for (start, end) in spans {
         let span = &frames[start..end];
+        if !run.marks.is_empty() {
+            let _ = writeln!(s, "{start}~{end}초 · 끊김 주변");
+            s.push_str(&crate::collect::pulse::describe(
+                span.iter().flatten().copied(),
+            ));
+        }
         if span.iter().any(Option::is_none) {
             let _ = writeln!(s, "{start}~{end}초 · 공백으로 비교 제외");
             continue;

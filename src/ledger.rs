@@ -64,6 +64,9 @@ pub struct Group {
     missing: [usize; 5],
 }
 impl Group {
+    pub fn resident(&self) -> Option<f64> {
+        self.total[2].filter(|_| self.missing[2] == 0)
+    }
     pub fn complete_cpu(&self) -> Option<f64> {
         self.total[0].filter(|_| self.missing[0] == 0)
     }

@@ -5,7 +5,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-fn fixture() -> Run {
+pub(crate) fn fixture() -> Run {
     let frames = (1..=60)
         .map(|slot| Frame {
             activity: Activity::default(),
@@ -423,4 +423,40 @@ fn b18_book_private() {
 fn b22_default() {
     #[cfg(not(any(feature = "isolated", feature = "authorized-t01")))]
     assert!(!std::hint::black_box(hacknyang_boost::session::ENABLED));
+}
+
+#[test]
+fn c04_stutter_and_admission() {
+    use crate::collect::{
+        pulse,
+        watch::{Load, load},
+    };
+    let mut run = fixture();
+    let f = &mut run.frames[2];
+    f.mem.as_mut().unwrap().avail = 8000.;
+    f.activity.queue = Some(0);
+    assert_eq!(load(f), Load::Clear);
+    f.cpu.as_mut().unwrap().cores[0] = 97.;
+    assert_eq!(load(f), Load::Unknown);
+    f.disks
+        .as_mut()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .read
+        .as_mut()
+        .unwrap()
+        .millis = 120.;
+    let book = &mut f.apps.as_mut().unwrap().book;
+    for k in [0, 1, 3, 3, 5] {
+        book.add((k as u32, 1), "private", k, [Some(2.); 5]);
+    }
+    let msg = pulse::describe(std::iter::once(&*f));
+    for word in ["논리 CPU", "24.0ms", "브라우저와 VM", "컴파일", "Windows"] {
+        assert!(msg.contains(word), "{msg}");
+    }
+    f.cost = 52.;
+    assert!(pulse::describe(std::iter::once(&*f)).contains("자체 수집"));
+    f.gap = Some("gap".into());
+    assert!(!pulse::describe(std::iter::once(&*f)).contains("24.0ms"));
 }

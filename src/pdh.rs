@@ -324,37 +324,45 @@ impl Drop for Query {
 type Request = (std::time::Instant, std::sync::mpsc::SyncSender<Raw>);
 static PROVIDER: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Request>>> =
     std::sync::Mutex::new(None);
+pub struct Pending(std::time::Instant, std::sync::mpsc::Receiver<Raw>);
+impl Pending {
+    pub fn finish(request: Option<Self>) -> Raw {
+        if let Some(Self(start, rx)) = request
+            && let Ok(reply) = rx
+                .recv_timeout(std::time::Duration::from_millis(24).saturating_sub(start.elapsed()))
+        {
+            return reply;
+        }
+        Raw::missing()
+    }
+}
 impl Raw {
-    pub fn capture() -> Self {
+    fn missing() -> Self {
+        let error = || "성능 카운터 준비 중 또는 시간 초과".to_string();
+        Self {
+            queue: Err(error()),
+            disks: std::array::from_fn(|_| Err(error())),
+            pages: std::array::from_fn(|_| Err(error())),
+            bases: std::array::from_fn(|_| Err(error())),
+            #[cfg(test)]
+            processes: std::array::from_fn(|_| Err(error())),
+        }
+    }
+    pub fn begin() -> Option<Pending> {
         use std::{
             sync::mpsc,
             time::{Duration, Instant},
         };
-        let missing = || {
-            let error = || "성능 카운터 준비 중 또는 시간 초과".to_string();
-            Raw {
-                queue: Err(error()),
-                disks: std::array::from_fn(|_| Err(error())),
-                pages: std::array::from_fn(|_| Err(error())),
-                bases: std::array::from_fn(|_| Err(error())),
-                #[cfg(test)]
-                processes: std::array::from_fn(|_| Err(error())),
-            }
-        };
-        let Ok(mut provider) = PROVIDER.try_lock() else {
-            return missing();
-        };
+        let mut provider = PROVIDER.try_lock().ok()?;
         let (tx, rx) = mpsc::sync_channel(1);
-        let mut request = (Instant::now(), tx);
+        let start = Instant::now();
+        let mut request = (start, tx);
         if let Some(p) = provider.as_ref() {
             match p.try_send(request) {
                 Ok(()) => {
-                    drop(provider);
-                    return rx
-                        .recv_timeout(Duration::from_millis(24))
-                        .unwrap_or_else(|_| missing());
+                    return Some(Pending(start, rx));
                 }
-                Err(mpsc::TrySendError::Full(_)) => return missing(),
+                Err(mpsc::TrySendError::Full(_)) => return None,
                 Err(mpsc::TrySendError::Disconnected(r)) => request = r,
             }
         }
@@ -366,7 +374,10 @@ impl Raw {
                 let q = Query::new();
                 while let Ok((start, reply)) = receive.recv_timeout(Duration::from_secs(7)) {
                     if start.elapsed() <= Duration::from_millis(20) {
-                        let _ = reply.send(q.sample());
+                        let sample = q.sample();
+                        if start.elapsed() <= Duration::from_millis(24) {
+                            let _ = reply.send(sample);
+                        }
                     }
                 }
             })
@@ -374,9 +385,7 @@ impl Raw {
         {
             *provider = Some(send);
         }
-        drop(provider);
-        rx.recv_timeout(Duration::from_millis(24))
-            .unwrap_or_else(|_| missing())
+        Some(Pending(start, rx))
     }
 }
 #[cfg(test)]

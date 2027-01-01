@@ -1,3 +1,5 @@
+pub mod effect;
+pub mod pulse;
 pub mod watch;
 use crate::{model::*, pdh};
 use std::{
@@ -219,11 +221,8 @@ fn process(id: u32, exe: &[u16], parent: u32, cutoff: u64) -> Result<((u32, u64)
         })
         .flatten();
     let len = exe.iter().position(|v| *v == 0).unwrap_or(exe.len());
-    let name = String::from_utf16_lossy(&exe[..len])
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(260)
-        .collect();
+    let mut name = String::from_utf16_lossy(&exe[..len]);
+    name.retain(|c| !c.is_control());
     Ok((
         (id, ticks(created)),
         Process {
@@ -238,9 +237,95 @@ fn process(id: u32, exe: &[u16], parent: u32, cutoff: u64) -> Result<((u32, u64)
         },
     ))
 }
+// Windows 11 26100.4770+. Query only the process directory, without thread
+// arrays. Continue to use the same access checks and creation-time identity.
+// A different ABI or a partial response falls back to Toolhelp.
+#[cfg(target_pointer_width = "64")]
+fn basic_tasks(cutoff: u64) -> Option<Tasks> {
+    const BASIC: i32 = 252;
+    let mut words = vec![0u64; 8192];
+    let mut used = 0;
+    loop {
+        let size = size_of_val(words.as_slice()) as u32;
+        let status =
+            unsafe { NtQuerySystemInformation(BASIC, words.as_mut_ptr().cast(), size, &mut used) };
+        if status == 0 && used <= size {
+            break;
+        }
+        if status != STATUS_INFO_LENGTH_MISMATCH || used <= size || used > 2097152 {
+            return None;
+        }
+        words.resize((used as usize).div_ceil(8), 0);
+    }
+    // Read the aligned header as words. The UTF-16 address is an offset into
+    // this response, never an independently trusted pointer.
+    let mut pos = 0usize;
+    let mut out = Tasks::default();
+    let end = used as usize;
+    loop {
+        if pos + 48 > end {
+            return None;
+        }
+        let header = &words[pos / 8..][..6];
+        let next = header[0] as u32 as usize;
+        let stop = if next == 0 { end } else { pos + next };
+        if stop > end || stop < pos + 48 || !next.is_multiple_of(8) {
+            return None;
+        }
+        let pid = u32::try_from(header[1]).ok()?;
+        let parent = u32::try_from(header[2]).ok()?;
+        if pid != 0 {
+            let len = header[4] as u16 as usize;
+            let offset = (header[5] as usize).checked_sub(words.as_ptr() as usize)?;
+            if !len.is_multiple_of(2)
+                || !offset.is_multiple_of(2)
+                || len == 0
+                || len > 520
+                || offset < pos + 48
+                || offset.checked_add(len)? > stop
+            {
+                return None;
+            }
+            let exe = unsafe {
+                slice::from_raw_parts(words.as_ptr().cast::<u16>().add(offset / 2), len / 2)
+            };
+            out.sample(pid, exe, parent, cutoff);
+        }
+        if next == 0 {
+            break;
+        }
+        pos = stop;
+    }
+    out.by_key
+        .keys()
+        .any(|id| id.0 == std::process::id())
+        .then_some(out)
+}
+impl Tasks {
+    fn sample(&mut self, id: u32, name: &[u16], parent: u32, cutoff: u64) {
+        if self.by_key.len() >= 4096 {
+            self.truncated += 1;
+            return;
+        }
+        match process(id, name, parent, cutoff) {
+            Ok((key, p)) => {
+                self.by_key.insert(key, p);
+            }
+            Err(ERROR_ACCESS_DENIED) => self.denied += 1,
+            Err(_) => self.failed += 1,
+        }
+    }
+}
 fn tasks() -> Reading<Tasks> {
     let mut now = FILETIME::default();
     unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
+    #[cfg(target_pointer_width = "64")]
+    if let Some(v) = basic_tasks(ticks(now)) {
+        return Ok(v);
+    }
+    tool_tasks(ticks(now))
+}
+fn tool_tasks(cutoff: u64) -> Reading<Tasks> {
     let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if handle == INVALID_HANDLE_VALUE {
         return Err(last_error());
@@ -255,21 +340,13 @@ fn tasks() -> Reading<Tasks> {
     }
     let mut out = Tasks::default();
     loop {
-        if out.by_key.len() >= 4096 {
-            out.truncated += 1
-        } else if entry.th32ProcessID != 0 {
-            match process(
+        if entry.th32ProcessID != 0 {
+            out.sample(
                 entry.th32ProcessID,
                 &entry.szExeFile,
                 entry.th32ParentProcessID,
-                ticks(now),
-            ) {
-                Ok((id, p)) => {
-                    out.by_key.insert(id, p);
-                }
-                Err(ERROR_ACCESS_DENIED) => out.denied += 1,
-                Err(_) => out.failed += 1,
-            }
+                cutoff,
+            );
         }
         if unsafe { Process32NextW(snap.0, &mut entry) } == 0 {
             let code = unsafe { GetLastError() };
@@ -418,18 +495,28 @@ fn apps(a: &Reading<Tasks>, b: &Reading<Tasks>, dt: f64, logical: u32) -> Readin
         };
         result.valid += 1;
         if d > 0 {
-            result.top.push(App {
-                name: p.name.clone(),
-                cpu: d as f64 / (dt * 100000. * logical as f64),
-                memory: p.mem,
-            });
+            let cpu = d as f64 / (dt * 1e5 * logical as f64);
+            let pos = result
+                .top
+                .partition_point(|x| x.cpu > cpu || (x.cpu == cpu && x.name <= p.name));
+            if pos >= 5 {
+                continue;
+            }
+            if result.top.len() == 5 {
+                result.top.pop();
+            }
+            result.top.insert(
+                pos,
+                App {
+                    name: p.name.clone(),
+                    cpu,
+                    memory: p.mem,
+                },
+            );
         }
     }
     result.book.vm.sort_unstable();
-    result
-        .top
-        .sort_by(|x, y| y.cpu.total_cmp(&x.cpu).then(x.name.cmp(&y.name)));
-    result.top.truncate(5);
+
     Ok(result)
 }
 #[derive(Clone, Copy, Default)]
@@ -627,9 +714,12 @@ impl Snapshot {
         Self::sample(n, true)
     }
     fn sample(n: u32, network: bool) -> Self {
+        let at = Instant::now();
+        let wall = SystemTime::now();
+        let request = pdh::Raw::begin();
         Self {
-            at: Instant::now(),
-            wall: SystemTime::now(),
+            at,
+            wall,
             cores: processors(n),
             mem: memory(),
             net: if network {
@@ -637,8 +727,8 @@ impl Snapshot {
             } else {
                 Err("관찰 제외".into())
             },
-            disk: pdh::Raw::capture(),
             tasks: tasks(),
+            disk: pdh::Pending::finish(request),
         }
     }
 }
@@ -867,6 +957,97 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "실제 Windows 단계별 프로파일"]
+fn b21_profile() {
+    let n = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+    fn ticks_now() -> u64 {
+        let mut t = [FILETIME::default(); 4];
+        let [start, exit, kernel, user] = &mut t;
+        assert_ne!(
+            unsafe { GetThreadTimes(GetCurrentThread(), start, exit, kernel, user) },
+            0
+        );
+        ticks(*kernel) + ticks(*user)
+    }
+    let mut last = Instant::now();
+    let init = ticks_now();
+    let q = pdh::Query::new();
+    println!(
+        "cold query {:?}, thread CPU {} us",
+        last.elapsed(),
+        (ticks_now() - init) / 10
+    );
+    let mut cpu = [0u64; 6];
+    let mut prev = tasks();
+    #[cfg(target_pointer_width = "64")]
+    println!(
+        "basic count {:?}",
+        basic_tasks(u64::MAX).map(|a| a.by_key.len())
+    );
+    let mut phases = [[0u128; 16]; 6];
+    for i in 0..16 {
+        let mut prev_cpu = ticks_now();
+        last = Instant::now();
+        let _ = (processors(n), memory());
+        phases[0][i] = last.elapsed().as_micros();
+        let now = ticks_now();
+        cpu[0] += now - prev_cpu;
+        prev_cpu = now;
+        last = Instant::now();
+        let _ = q.sample();
+        phases[1][i] = last.elapsed().as_micros();
+        let now = ticks_now();
+        cpu[1] += now - prev_cpu;
+        prev_cpu = now;
+        last = Instant::now();
+        let _ = adapters(None);
+        phases[2][i] = last.elapsed().as_micros();
+        let now = ticks_now();
+        cpu[2] += now - prev_cpu;
+        prev_cpu = now;
+        last = Instant::now();
+        let next = tasks();
+        phases[3][i] = last.elapsed().as_micros();
+        let now = ticks_now();
+        cpu[3] += now - prev_cpu;
+        prev_cpu = now;
+        last = Instant::now();
+        let _ = apps(&prev, &next, 1., n);
+        phases[4][i] = last.elapsed().as_micros();
+        let now = ticks_now();
+        cpu[4] += now - prev_cpu;
+        prev_cpu = now;
+        last = Instant::now();
+        let old = tool_tasks(u64::MAX);
+        phases[5][i] = last.elapsed().as_micros();
+        let now = ticks_now();
+        cpu[5] += now - prev_cpu;
+        if let (Ok(a), Ok(b)) = (&old, &next) {
+            let same = a
+                .by_key
+                .iter()
+                .filter(|(k, v)| {
+                    b.by_key
+                        .get(k)
+                        .is_some_and(|p| p.name == v.name && p.parent == v.parent)
+                })
+                .count();
+            println!("same {same} old {} new {}", a.by_key.len(), b.by_key.len());
+        }
+        prev = next;
+        thread::sleep(Duration::from_millis(100));
+    }
+    println!("thread CPU us per sample {:?}", cpu.map(|t| t / 160));
+    for (phase, mut times) in ["core", "PDH", "net", "process", "rank", "toolhelp"]
+        .into_iter()
+        .zip(phases)
+    {
+        times.sort_unstable();
+        println!("{phase} us {times:?}");
+    }
+}
 #[cfg(test)]
 #[test]
 fn b21_start_cost() {
