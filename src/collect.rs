@@ -359,7 +359,9 @@ fn tool_tasks(cutoff: u64) -> Reading<Tasks> {
     }
     Ok(out)
 }
-pub(crate) fn host_processes() -> Option<(String, String)> {
+pub(crate) fn host_processes(
+    seen: &mut HashMap<String, crate::ledger::Group>,
+) -> Option<(String, String)> {
     use std::fmt::Write;
     let logical = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
     let start = Instant::now();
@@ -408,7 +410,7 @@ pub(crate) fn host_processes() -> Option<(String, String)> {
         );
     }
     for (key, p) in rows {
-        let cpu = baseline
+        let rate = baseline
             .by_key
             .get(key)
             .filter(|prev| {
@@ -416,8 +418,13 @@ pub(crate) fn host_processes() -> Option<(String, String)> {
             })
             .and_then(|prev| p.time.checked_sub(prev.time))
             .map(|n| n as f64 / 100000. / dt / logical as f64)
-            .filter(|n| *n <= 100.)
-            .map_or("미확인".into(), |v| format!("{v:.2}%"));
+            .filter(|n| *n <= 100.);
+        let image = p.name.to_ascii_lowercase();
+        let stem = image.strip_suffix(".exe").unwrap_or(&image);
+        seen.entry(stem.into())
+            .or_default()
+            .add([rate, p.mem.map(|v| v.0), p.private, None, None]);
+        let cpu = rate.map_or("미확인".into(), |v| format!("{v:.2}%"));
         let _ = writeln!(
             s,
             "{}  [{}]    {} / {} / {}    CPU {cpu}",

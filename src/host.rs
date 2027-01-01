@@ -412,7 +412,8 @@ pub struct Info {
 fn inventory(with_vm: bool, preview: Option<std::sync::mpsc::SyncSender<String>>) -> Info {
     // VMware 공식 도구가 끝난 후 WMI를 초기화해 두 작업의 메모리 정점이 겹치지 않게 한다.
     let started = crate::collect::utc();
-    let (intro, apps) = crate::collect::host_processes().unzip();
+    let mut seen = std::collections::HashMap::new();
+    let (intro, apps) = crate::collect::host_processes(&mut seen).unzip();
     let mut text = format!("조회 시작  {started}    ·    별도 시점의 호스트 상태\n");
     if let Some(first) = intro {
         text.push_str(&first);
@@ -463,7 +464,7 @@ fn inventory(with_vm: bool, preview: Option<std::sync::mpsc::SyncSender<String>>
         ),
         ("전원 계획과 실행 제한", Some(power())),
         ("VMware Workstation", Some(hardware)),
-        ("시작 앱 등록", inventory::startup(&db)),
+        ("시작 앱 등록", inventory::startup(&db, &seen)),
         ("프로세스별 전용 상주 / 전용 커밋 / 전체 상주  ·  MiB", apps),
     ] {
         text.push_str(&format!(

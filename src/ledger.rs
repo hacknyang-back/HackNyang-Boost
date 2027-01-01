@@ -64,13 +64,16 @@ pub struct Group {
     missing: [usize; 5],
 }
 impl Group {
+    pub fn complete(&self, index: usize) -> Option<f64> {
+        self.total[index].filter(|_| self.missing[index] == 0)
+    }
     pub fn resident(&self) -> Option<f64> {
         self.total[2].filter(|_| self.missing[2] == 0)
     }
     pub fn complete_cpu(&self) -> Option<f64> {
         self.total[0].filter(|_| self.missing[0] == 0)
     }
-    fn add(&mut self, v: Values) {
+    pub(crate) fn add(&mut self, v: Values) {
         self.n += 1;
         for (i, x) in v.into_iter().enumerate() {
             if let Some(x) = x {
@@ -97,6 +100,8 @@ impl Group {
 #[derive(Debug, Default)]
 pub struct Book {
     pub groups: [Group; 9],
+    // A subset of group 6, never added to its total twice.
+    pub sync: Group,
     pub ranks: [Vec<(String, u32, f64)>; 5],
     rest: [Option<f64>; 5],
     pub vm: Vec<(u32, u64)>,
@@ -105,6 +110,13 @@ pub struct Book {
 impl Book {
     pub fn add(&mut self, key: (u32, u64), name: &str, k: usize, v: Values) {
         self.groups[k].add(v);
+        if k == 6
+            && ["onedrive.exe", "dropbox.exe", "googledrivefs.exe"]
+                .iter()
+                .any(|x| name.eq_ignore_ascii_case(x))
+        {
+            self.sync.add(v);
+        }
         if k == 1 {
             self.vm.push(key)
         }

@@ -335,6 +335,9 @@ impl Session {
         update
     }
     pub fn admission(&self) -> Load {
+        self.for_kind(self.task.kind)
+    }
+    pub fn for_kind(&self, kind: usize) -> Load {
         if self.gate.state != Load::Clear {
             return self.gate.state;
         }
@@ -344,7 +347,7 @@ impl Session {
         let samples = self.recent.iter().rev().take_while(|f| end.at - f.at < 15.);
         let mut stable = 0.;
         for f in samples {
-            if load(f) != Load::Clear || !headroom(f, self.task.kind) {
+            if load(f) != Load::Clear || !headroom(f, kind) {
                 break;
             }
             stable += f.dt;

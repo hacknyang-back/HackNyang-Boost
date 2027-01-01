@@ -138,22 +138,39 @@ pub fn storage(com: &Com) -> Option<String> {
     }
     (!s.is_empty()).then_some(s)
 }
-pub fn startup(db: &Db) -> Option<String> {
+pub fn startup(
+    db: &Db,
+    seen: &std::collections::HashMap<String, crate::ledger::Group>,
+) -> Option<String> {
     let rows = db.rows("SELECT Name,Location FROM Win32_StartupCommand")?;
     let mut s = format!("등록 {}건 · 실제 실행 여부와 영향은 미확인\n", rows.len());
     for row in rows {
         let loc = row.text("Location");
+        let name = row.text("Name");
+        let key = name.to_ascii_lowercase();
+        let key = key.strip_suffix(".exe").unwrap_or(&key);
+        let display = |n: Option<f64>| n.map_or_else(|| "—".to_string(), |v| format!("{v:.1}"));
+        let usage = seen.get(key).map_or_else(
+            || "실행 후보 미확인".to_string(),
+            |g| {
+                format!(
+                    "같은 이름 {}개 · CPU {}% / 전용 상주 {} MiB",
+                    g.n,
+                    display(g.complete_cpu()),
+                    display(g.resident())
+                )
+            },
+        );
         let _ = writeln!(
             s,
-            "{}    {}",
+            "{}    {name} · {usage}",
             if loc.starts_with("HKLM") {
                 "컴퓨터"
             } else if loc.starts_with("HK") {
                 "사용자"
             } else {
                 "시작 폴더 등"
-            },
-            row.text("Name")
+            }
         );
     }
     Some(s)
