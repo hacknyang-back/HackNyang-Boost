@@ -558,7 +558,7 @@ impl State {
                         t.selected,
                     );
                     if s.study.started() {
-                        let _ = a.tx.try_send(Command::Mark);
+                        let _ = a.tx.try_send(Command::Mark(now));
                     }
                 }
             }
@@ -597,9 +597,9 @@ impl State {
             }
             (Page::Work, E) | (Page::Task, C) if id == E || s.task.active() => {
                 if let Some(a) = &s.watch
-                    && a.tx.try_send(Command::Mark).is_ok()
+                    && a.tx.try_send(Command::Mark(now)).is_ok()
                 {
-                    s.marked_at = Some(a.start.elapsed().as_secs_f64());
+                    s.marked_at = Some(now.duration_since(a.start).as_secs_f64());
                     s.scan_overlap = t
                         .scan
                         .as_ref()

@@ -214,7 +214,7 @@ impl Study {
     pub fn text(&self, active: bool) -> String {
         let mut s = format!("{}\n{}\n", self.verdict(), self.note);
         if !self.started() {
-            s.push_str("하던 일은 그대로 두고 새 작업의 시작을 미루는 등 한 가지만 바꿀 때 ‘조치 표시’를 누르세요. 10분간 관찰합니다.\n")
+            s.push_str("30분 이상 관찰을 켜고 새 작업의 시작 시점 등 한 가지만 바꿀 때 ‘조치 표시’를 누르세요. 10분간 관찰합니다.\n")
         } else if !active && self.points[4].is_none() {
             s.push_str("관찰 종료 · 빠진 시점은 추정하지 않습니다.\n")
         }

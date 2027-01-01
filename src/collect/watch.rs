@@ -105,7 +105,7 @@ impl Gate {
     }
 }
 pub enum Command {
-    Mark,
+    Mark(Instant),
     Stop,
     Device,
 }
@@ -158,10 +158,10 @@ impl Watch {
                             break;
                         }
                         match cmd.recv_timeout(target - now) {
-                            Ok(Command::Mark) => {
+                            Ok(Command::Mark(marked)) => {
                                 gate.fine = gate.cooldown == 0.;
                                 gate.stable = 0.;
-                                target = mark_deadline(prev.at, now, target);
+                                target = mark_deadline(prev.at, marked, target);
                             }
                             Ok(Command::Device) => changed = true,
                             Err(mpsc::RecvTimeoutError::Timeout) => break,
@@ -190,7 +190,10 @@ impl Watch {
                     } else if dt < 0.65
                         || curr.at.saturating_duration_since(target).as_millis() > 500
                     {
-                        Some("수집 시작 지연 또는 간격 이상".into())
+                        Some(format!(
+                            "수집 간격 {dt:.2}초 · 기한 초과 {}ms",
+                            curr.at.saturating_duration_since(target).as_millis()
+                        ))
                     } else {
                         None
                     };
@@ -286,7 +289,8 @@ impl Session {
                     }
                     if f.gap.is_some() {
                         self.interruptions += 1;
-                        self.gap_note = f.gap.clone().unwrap_or_default();
+                        self.gap_note =
+                            format!("+{:.1}초 · {}", f.at, f.gap.as_deref().unwrap_or_default());
                     } else {
                         self.valid_seconds += f.dt;
                     }
@@ -501,9 +505,9 @@ mod tests {
     fn c01_no_short_interval_on_mark() {
         let a = Instant::now();
         let end = a + Duration::from_secs(4);
-        for ms in [0, 5, 600, 799, 1200, 3999] {
+        for ms in [0, 5, 600, 799, 1200, 2500, 3999] {
             let t = mark_deadline(a, a + Duration::from_millis(ms), end);
-            assert!(t >= a + Duration::from_secs(1) && t <= end);
+            assert_eq!(t, a + Duration::from_millis(ms.max(1000)));
         }
     }
     #[test]
