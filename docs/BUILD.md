@@ -18,7 +18,7 @@ cargo test --locked --features isolated
 cargo build --locked --release --features isolated --target-dir target\practice
 ```
 
-## 실제 창 검증 · v0.2.0-dev.2
+## 실제 창 검증 · v0.2.0-dev.3
 
 C 드라이브에 있는 격리 작업본에서 Windows PowerShell 5.1을 일반 권한으로 엽니다. 각 명령의 종료 코드를 확인하고 실패하면 해당 결과는 제외합니다. `Desk`가 시험마다 별도 데스크톱을 만들어 그 안에서 생성한 창에만 메시지를 보냅니다. 사용자 데스크톱으로 전환하지 않습니다. 결과 경로는 실행마다 새로 지정하세요. 저장 시험은 해당 빌드 옆에도 요약 한 건을 남깁니다. 시험 로그와 화면은 로컬에서만 확인하세요.
 
@@ -36,7 +36,7 @@ foreach ($src in 'CheckWindow','Desk','Workload','Quarantine','CompilePair') {
 rustc --edition 2024 scripts\compare.rs -o evidence\compare.exe
 if ($LASTEXITCODE) { throw 'compare' }
 $exe = '.\target\release\HackNyangBoost.exe'
-foreach ($mode in 'starts','locked','keys','minimized','quick','host','earlyback','pages','scan','signals','design','study','marks','none','three') {
+foreach ($mode in 'starts','locked','keys','minimized','quick','host','earlyback','pages','scan','signals','design','study','marks','none','three','personal','storage-edge') {
     .\evidence\desk.exe evidence\check.exe "evidence\run-$mode" $exe $mode
     if ($LASTEXITCODE) { throw $mode }
 }
@@ -66,3 +66,28 @@ AC 전원, C 여유 10 GiB 이상, 추가 일감 예상량 3배 이상, 가용 R
 - `rustc -O --edition 2024 scripts/slices.rs -o evidence/slices.exe` 후 `evidence\slices.exe`로 M5를 실행합니다. 각 조건에서 같은 64개 블록과 64개 짧은 요청을 처리합니다. 블록 전체가 끝날 때 응답하거나 첫 부분이 끝나면 응답하는 두 조건을 5회 교차합니다. 결과 두 값과 이벤트 수가 같아야 합니다.
 - `evidence\CompilePair.exe`는 두 라이브러리와 검증 프로그램만 포함한 임시 Rust 작업공간을 새로 만들고 오프라인에서 독립 빌드합니다. x64 Job Object에 빌드 트리 커밋 256 MiB 상한을 적용합니다.
 - `evidence\Quarantine.exe`는 경로 인수를 받지 않습니다. `--refusal-test`는 메타데이터를 변경하지 않고 여유 0·승인 재사용·세대 변경 거부를 검증합니다. 별도 모드 `--crash-test`는 자체 생성한 자식을 보류 직후 종료하고 감독 프로세스가 개체와 해시를 다시 확인한 뒤 복원합니다. 시험 도구가 같은 볼륨에 직접 만든 고정 크기 파일에 한해 이동·복구와 별도 제거를 검증합니다. 실패 증거는 자동으로 정리하지 않습니다.
+
+## 빌드와 파일 처리 교차 시험
+
+`personal`은 한 프로세스에서 1분을 네 번 재고, 세 번의 중복 등록 차단과 네 번째 비교, 세 회차 화면 전환 및 등록 해제를 확인합니다. 환경이 달라져 비교할 수 없으면 유효한 네 회차를 얻지 못한 것으로 기록합니다. `scan-pair`에는 검증 당시 dev.2 실행 파일을 `target\dev2\HackNyangBoost.exe`에 보존해야 합니다. SHA-256이 일치할 때만 실행합니다. 두 버전 모두 같은 4,096개와 논리 0.50 MiB를 확인해야 합니다.
+
+빌드 연구에는 원격 개발 브랜치에서 받은 독립 작업본 `evidence\verified02`의 깨끗한 dev.2 소스가 필요합니다. 아래 코드는 기존 작업본을 변경하지 않습니다. 관리자 권한과 네트워크 없이 실행하며 각 모드 전에 위 자원 조건을 다시 확인합니다. 컴파일러와 잠금 의존성을 미리 준비하세요.
+
+```powershell
+$rev = git -C evidence/verified02 rev-parse HEAD
+if ($LASTEXITCODE -or $rev -ne 'dd1f6159c35306ce2006ba6ce8f7ee166ba565eb') { throw 'dev.2' }
+$dirty = git -C evidence/verified02 status --porcelain
+if ($LASTEXITCODE -or $dirty) { throw 'source' }
+& $csc /nologo /codepage:65001 /platform:x64 /r:System.Drawing.dll /r:System.Windows.Forms.dll /main:Research /out:evidence\research.exe scripts\Research.cs scripts\CompilePair.cs
+if ($LASTEXITCODE) { throw 'compile' }
+$mode = 'build'
+.\evidence\desk.exe evidence\research.exe $mode
+if ($LASTEXITCODE) { throw $mode }
+$run = Get-ChildItem evidence -Directory -Filter "research-$mode-*" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+node scripts/research.js $run.FullName
+if ($LASTEXITCODE) { throw 'incomplete' }
+```
+
+- `build`는 그룹 집계와 진단 소스로 구성한 작은 작업공간의 Cargo jobs 2 대 1입니다. 매번 빈 target에 빌드하며 성공과 실행 검증을 모두 요구합니다.
+- `workers`는 1 대 2개, `start`는 동시 대 요청 순번 × 15ms부터 허용, `io`는 4 대 64 KiB, `slice`는 3 MiB 전체 대 첫 64 KiB 뒤 짧은 조회입니다. 나머지는 2개 작업자, 동시 시작, 64 KiB, 전체 처리 후 조회입니다. 각 요청마다 12회씩 여섯 요청을 처리합니다. 미리 생성한 파일과 캐시가 있는 조건입니다.
+- 각 비교는 준비 3회와 본시험 5묶음으로 진행합니다. A/B/A′와 B/A/B′를 번갈아 사용합니다. `node scripts/research.js evidence/run-scan-pair`로 저장소 결과도 분석할 수 있습니다. 출력은 중앙값 또는 전체 이벤트 p95, 표본 수, 회차별 최소·최대, B가 낮은 묶음 수 순입니다. CPU와 시간은 ms, 메모리는 MiB, 논리 I/O는 바이트입니다. 총 시간·자원·응답을 함께 확인하고 원자료를 공유하지 마세요.
