@@ -92,6 +92,16 @@ impl Tools {
                         .and_then(|h| h.as_ref().ok())
                         .and_then(|v| v.as_deref());
                     self.storage_text = r.display(older.or(self.previous.as_ref()));
+                    if ctl.cancel.load(Acquire) {
+                        self.storage_text.insert_str(
+                            0,
+                            if r.done {
+                                "취소 요청 전에 분석이 끝났습니다.\n"
+                            } else {
+                                "취소 요청으로 분석을 중단했습니다.\n"
+                            },
+                        );
+                    }
                     match history {
                         Some(Ok(_)) => self.storage_text.push_str("\n사용자 보호 이력 저장 완료"),
                         Some(Err(e)) => self.storage_text.push_str(&format!("\n{e}")),

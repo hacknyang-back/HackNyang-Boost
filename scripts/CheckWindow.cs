@@ -381,6 +381,7 @@ class CheckWindow {
  var sw=Stopwatch.StartNew();Click(122);
  if(!Text().Contains("취소"))throw new Exception("cancel");
  var ui=sw.Elapsed.TotalMilliseconds;WaitFor(125,2000);
+ if(!Text().Contains("취소 요청으로 분석을 중단")||!Text().Contains("일부 집계"))throw new Exception("lost cancel result");
  Note("취소 요청 ms "+ui+" 작업자 결과 수신 ms "+sw.Elapsed.TotalMilliseconds);
  if(ui>250)throw new Exception("slow");
  Thread.Sleep(410);Click(120);Thread.Sleep(400);Click(120);Click(106);Click(106);
