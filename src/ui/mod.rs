@@ -120,6 +120,9 @@ struct State {
     remaining: u32,
     tick: Option<Instant>,
     delay: f64,
+    stalls: Vec<(f64, f64)>,
+    personal: crate::personal::Diary,
+    reference_view: bool,
     stopping: bool,
     report: Option<Report>,
     notice: String,
@@ -143,6 +146,7 @@ impl State {
             Page::Guide => "VMware 실행 방식 알아보기".into(),
             Page::Power => "전원 계획 확인과 복구".into(),
             Page::Consent => "한 항목만 최종 확인".into(),
+            Page::Compare if self.reference_view => "내 기준과 비교".into(),
             Page::Compare => "최근 세 회차 비교".into(),
             Page::Home => "1분 진단".into(),
             Page::Effect => "조치 후 10분 · 변화 비교".into(),
@@ -313,6 +317,19 @@ impl State {
                         );
                         place(w, APPROVE, 218, 482, 218, 47);
                     }
+                    if page == Page::Compare {
+                        let switch = if self.reference_view {
+                            "세 회차 보기"
+                        } else {
+                            "내 기준 보기"
+                        };
+                        for (i, label) in [switch, "평소로 등록", "기준 지우기"].iter().enumerate()
+                        {
+                            let id = 119 + i as i32;
+                            caption(child(w, id), label);
+                            place(w, id, 212 + i as i32 * 167, 482, 156, 47);
+                        }
+                    }
                     if page == Page::Why {
                         place(w, WORK, 212, 482, 156, 47);
                         place(w, COMPARE, 379, 482, 155, 47);
@@ -396,8 +413,21 @@ impl State {
                     self.review(w, msg);
                 }
             }
-            (Page::Why, COMPARE) => {
+            (Page::Compare, 119) if self.reference_view => {
+                self.reference_view = false;
                 self.comparison = self.history.display();
+                self.comparison.push_str(&self.personal.summary());
+                self.show(w, Page::Compare);
+            }
+            (Page::Compare, 119..=121) => {
+                self.reference_view = true;
+                self.comparison = self.personal.display(id);
+                self.show(w, Page::Compare);
+            }
+            (Page::Why, COMPARE) => {
+                self.reference_view = false;
+                self.comparison = self.history.display();
+                self.comparison.push_str(&self.personal.summary());
                 self.show(w, Page::Compare);
             }
             (Page::Home | Page::Why, HOST) => {
@@ -446,6 +476,7 @@ impl State {
                         self.marks.clear();
                         self.remaining = SECONDS;
                         self.delay = 0.;
+                        self.stalls.clear();
                         self.tick = None;
                         self.notice.clear();
                         self.report = None;
@@ -610,7 +641,15 @@ impl State {
         }
         let Some(job) = &self.job else { return };
         if let Some(t) = self.tick.replace(Instant::now()) {
-            self.delay = self.delay.max(t.elapsed().as_secs_f64() * 1000. - 100.);
+            let late = (t.elapsed().as_secs_f64() * 1000. - 100.).max(0.);
+            self.delay = self.delay.max(late);
+            if late >= 50.
+                && let Some(start) = self.started
+                && start.elapsed().as_secs() < 60
+                && self.stalls.len() < 600
+            {
+                self.stalls.push((start.elapsed().as_secs_f64(), late));
+            }
         }
         if self.started.is_none()
             && let Ok(t) = job.ready.try_recv()
@@ -664,6 +703,8 @@ impl State {
         {
             run.marks = std::mem::take(&mut self.marks);
             run.ui_delay = self.delay;
+            run.stalls = std::mem::take(&mut self.stalls);
+            self.personal.record(&run);
             self.tools.record(&run);
             self.history.record(&run);
             self.report = Some(Report::with_environment(run, environment));

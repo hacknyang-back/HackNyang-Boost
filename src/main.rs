@@ -7,6 +7,7 @@ mod host;
 mod ledger;
 mod model;
 mod pdh;
+mod personal;
 mod report;
 mod storage;
 mod ui;

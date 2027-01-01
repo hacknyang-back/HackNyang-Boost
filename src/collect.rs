@@ -54,8 +54,9 @@ fn processors(n: u32) -> Reading<Vec<u64>> {
     if n > 64 || n == 0 || n != unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } {
         return Err("CPU 구성 또는 간격 미지원".into());
     }
-    let mut input = vec![SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); n as usize];
-    let size = size_of_val(input.as_slice()) as u32;
+    let mut scratch = [SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); 64];
+    let input = &mut scratch[..n as usize];
+    let size = size_of_val(input) as u32;
     let mut returned = 0;
     let status = unsafe {
         NtQuerySystemInformation(
@@ -805,6 +806,28 @@ impl Drop for Job {
         }
     }
 }
+fn beat(
+    out: &mut Vec<Beat>,
+    left: &Reading<Vec<u64>>,
+    right: &Reading<Vec<u64>>,
+    at: f64,
+    dt: f64,
+) {
+    if !(0.18..=0.32).contains(&dt) {
+        return;
+    }
+    if let Ok(c) = cpu(left, right, dt)
+        && let Some((core, &peak)) = c.cores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))
+    {
+        out.push(Beat {
+            at,
+            dt,
+            core,
+            peak,
+            total: c.total,
+        });
+    }
+}
 fn measure(tx: SyncSender<Instant>, rx: &Receiver<()>, changed: &AtomicBool) -> Option<Run> {
     let logical = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
     let mut ids = BTreeMap::new();
@@ -812,6 +835,7 @@ fn measure(tx: SyncSender<Instant>, rx: &Receiver<()>, changed: &AtomicBool) -> 
         utc: utc(),
         logical,
         frames: Vec::with_capacity(SECONDS as usize),
+        beats: Vec::with_capacity(4 * SECONDS as usize),
         ..Default::default()
     };
     let mut prev = Snapshot::capture(logical);
@@ -820,6 +844,38 @@ fn measure(tx: SyncSender<Instant>, rx: &Receiver<()>, changed: &AtomicBool) -> 
     let mut last = 0;
     while last < SECONDS {
         let target = Duration::from_secs((last + 1) as u64);
+        let mut from = prev.at;
+        let ticks = &mut run.beats;
+        let anchor = ticks.len();
+        let mut base = None;
+        // No extra PDH/process queries. Skip expired slots rather than catching up.
+        for ms in [750, 500, 250] {
+            let point = target - Duration::from_millis(ms);
+            if start.elapsed() >= point {
+                continue;
+            }
+            if !matches!(
+                rx.recv_timeout(point.saturating_sub(start.elapsed())),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                return None;
+            }
+            let now = Instant::now();
+            if now.duration_since(start) >= target {
+                break;
+            }
+            let v = processors(logical);
+            beat(
+                ticks,
+                base.as_ref().unwrap_or(&prev.cores),
+                &v,
+                now.duration_since(start).as_secs_f64(),
+                now.duration_since(from).as_secs_f64(),
+            );
+            from = now;
+            base = Some(v);
+            run.fine_ms += now.elapsed().as_secs_f64() * 1000.;
+        }
         if !matches!(
             rx.recv_timeout(target.saturating_sub(start.elapsed())),
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -866,6 +922,17 @@ fn measure(tx: SyncSender<Instant>, rx: &Receiver<()>, changed: &AtomicBool) -> 
         frame.cost = curr.at.elapsed().as_secs_f64() * 1000.;
         if frame.cost > 350. {
             frame.gap = Some("수집기 지연".into())
+        }
+        if frame.gap.is_none() {
+            beat(
+                ticks,
+                base.as_ref().unwrap_or(&prev.cores),
+                &curr.cores,
+                at,
+                curr.at.duration_since(from).as_secs_f64(),
+            );
+        } else {
+            ticks.truncate(anchor)
         }
         run.frames.push(frame);
         run.elapsed = at;

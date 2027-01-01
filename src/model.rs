@@ -89,6 +89,14 @@ pub struct Frame {
     pub apps: Reading<Apps>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Beat {
+    pub at: f64,
+    pub dt: f64,
+    pub peak: f64,
+    pub core: usize,
+    pub total: f64,
+}
 #[derive(Debug, Default)]
 pub struct Run {
     pub utc: String,
@@ -96,6 +104,9 @@ pub struct Run {
     pub frames: Vec<Frame>,
     pub marks: Vec<f64>,
     pub ui_delay: f64,
+    pub beats: Vec<Beat>,
+    pub stalls: Vec<(f64, f64)>,
+    pub fine_ms: f64,
     pub logical: u32,
 }
 pub fn error(code: u32) -> String {

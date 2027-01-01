@@ -413,13 +413,13 @@ impl Report {
         let stats = stats(&frames);
         let valid = frames.len();
         let details = format!(
-            "왜 이렇게 판단했나요?   ·   규칙 2\n{}\n\n{}{}\n1초보다 짧은 끊김, 장치별 작업 귀속, 외부 서비스 지연은 확인할 수 없습니다. 단일 관찰은 원인 확정의 근거가 되지 않습니다.",
+            "왜 이렇게 판단했나요?   ·   규칙 2\n{}\n\n{}{}\n짧은 CPU 포화는 아래에 별도로 표시합니다. 다른 앱의 입력·화면 지연과 외부 서비스 상태는 미확인입니다. 단일 관찰은 원인 확정의 근거가 되지 않습니다.",
             verdict.observations.join("\n"),
             verdict.evidence,
             quality(&run, &frames)
         );
         let env = environment.summary(&run);
-        let mut details = details + &env;
+        let mut details = format!("{}\n{}{}", crate::personal::bursts(&run), details, env);
         let mut costs: Vec<_> = run
             .frames
             .iter()
