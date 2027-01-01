@@ -22,12 +22,21 @@ class CompilePair {
  [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr h);
  public static long[] Stats;public static double Peak;
  public static int Run(string app,string args,string dir){
+ return RunTree(app,args,dir,256);
+ }
+ // Separate build envelope for the actual full project. Synthetic jobs stay at 256.
+ public static int Project(string app,string dir,bool one){
+ string known=Path.GetFullPath(@"evidence\increment04");
+ if(dir!=known || !File.Exists(Path.Combine(dir,"Cargo.lock")))return -9;
+ return RunTree(app,"build --offline --locked --jobs "+(one?1:2),dir,512);
+ }
+ static int RunTree(string app,string args,string dir,long limit){
  var job=CreateJobObject(IntPtr.Zero,null);
  if(job==IntPtr.Zero)return -1;
  try{
  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION on x64
  byte[] buf=new byte[144];Buffer.BlockCopy(BitConverter.GetBytes(0x2200),0,buf,16,4);
- Buffer.BlockCopy(BitConverter.GetBytes(256L*1024*1024),0,buf,120,8);
+ Buffer.BlockCopy(BitConverter.GetBytes(limit*1024*1024),0,buf,120,8);
  if(!SetInformationJobObject(job,9,buf,buf.Length))return -2;
  var si=new Startup{size=Marshal.SizeOf(typeof(Startup))};
  Handles h;

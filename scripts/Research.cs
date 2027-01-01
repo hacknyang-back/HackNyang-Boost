@@ -12,7 +12,9 @@ using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
-class Research : Form {
+partial class Research : Form {
+ public static Action BrowserTick=null;
+ public static WaitHandle Started(){return ready;}
  const int Ping=0x8127;
  [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h,int m,IntPtr w,IntPtr l,int flags,uint ms,out IntPtr result);
  [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr p,[Out]long[] data);
@@ -32,12 +34,13 @@ class Research : Form {
  protected override void WndProc(ref Message m){
    if(m.Msg!=Ping){base.WndProc(ref m);return;}
    Interlocked.Exchange(ref dispatch,Stopwatch.GetTimestamp());
+   if(BrowserTick!=null)BrowserTick();
    armed=true;Invalidate();Update();armed=false;
    m.Result=m.WParam;
  }
  static double Ms(long t){return t*1000.0/Stopwatch.Frequency;}
  static string Values(List<double> a){return String.Join(" ",a.Select(x=>x.ToString("F5")));}
- class Probe:IDisposable{
+ public class Probe:IDisposable{
    public List<double> arrival=new List<double>(),draw=new List<double>();
    volatile bool failed,stop;Thread thread;
    public Probe(){
