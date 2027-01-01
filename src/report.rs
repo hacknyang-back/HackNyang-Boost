@@ -18,7 +18,7 @@ fn fmt<T>(r: &Reading<T>, f: impl FnOnce(&T) -> String) -> String {
 }
 fn avg(iter: impl Iterator<Item = f64>) -> Option<f64> {
     let (sum, n) = iter.fold((0., 0), |(s, n), x| (s + x, n + 1));
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 fn number(n: Option<f64>, precision: usize, unit: &str) -> String {
     n.map(|x| format!("{x:.precision$}{unit}"))
@@ -73,7 +73,7 @@ fn stats(frames: &[&Frame]) -> [(String, String); 4] {
             if observed && requests == 0. {
                 "요청 없음".into()
             } else {
-                number((requests > 0.).then(|| ms / requests), 2, " ms")
+                number((requests > 0.).then_some(ms / requests), 2, " ms")
             },
             if observed {
                 format!("총 {requests:.0}건 가중 평균")
@@ -192,6 +192,67 @@ fn quality(run: &Run, valid: &[&Frame]) -> String {
     s.push_str("\n\n자료 출처\nCPU는 Windows 프로세서 시간 차분, 앱은 GetProcessTimes와 시작 시각, 메모리는 GetPerformanceInfo 기준이며 결과 카드에는 마지막 유효 구간의 값이 표시됩니다. 앱은 전체 논리 CPU 대비 비율입니다. 상주 메모리에는 공유 페이지가 겹칠 수 있습니다.\n디스크와 페이지는 PDH 영문 카운터입니다. 지연은 요청당 구간 평균입니다. 요청이 없는 구간은 지연 비교에서 뺐습니다. 연결은 GetIfTable2로 읽었으며 서로 더하지 않았습니다. 링크 속도와 실제 전송량은 다릅니다.\n");
     s
 }
+
+// Local only. A group can participate without being the cause of a stall.
+fn overlap(run: &Run) -> String {
+    let mut s = String::from("\n작업이 겹친 구간 · 호스트에서 확인한 범위\n");
+    let mut spans = windows(&run.marks);
+    if spans.is_empty() {
+        spans.push((0, SECONDS as usize));
+    }
+    let frames = by_slot(run);
+    for (start, end) in spans {
+        let span = &frames[start..end];
+        if span.iter().any(Option::is_none) {
+            let _ = writeln!(s, "{start}~{end}초 · 공백으로 비교 제외");
+            continue;
+        }
+        let mut counts = [0usize; 9];
+        let mut cpu = [0.; 9];
+        let mut together = 0;
+        let mut pressure = 0;
+        for f in span.iter().flatten() {
+            let Ok(a) = &f.apps else { continue };
+            let mut active = 0;
+            for (k, g) in a.book.groups.iter().enumerate() {
+                if let Some(v) = g.complete_cpu() {
+                    counts[k] += 1;
+                    cpu[k] += v;
+                    if v >= 1. && k != 7 {
+                        active += 1;
+                    }
+                }
+            }
+            if active >= 2 {
+                together += 1;
+                if f.cpu.as_ref().is_ok_and(|v| v.total >= 85.)
+                    && f.activity.queue.is_some_and(|q| q >= 2)
+                {
+                    pressure += 1
+                }
+            }
+        }
+        let _ = writeln!(
+            s,
+            "{start}~{end}초 · 2그룹 이상이 각각 CPU 1% 이상인 표본 {together}개 · 그중 CPU 85% 이상과 대기 2개 이상 동반 {pressure}개"
+        );
+        for (k, n) in counts.into_iter().enumerate() {
+            if n > 0 {
+                let _ = write!(
+                    s,
+                    "{} {:.2}% ({}개)  ",
+                    crate::ledger::NAMES[k],
+                    cpu[k] / n as f64,
+                    n
+                );
+            }
+        }
+        s.push('\n');
+    }
+    s.push_str("그룹별 유효 표본 평균입니다. 점유율은 낭비나 원인을 뜻하지 않아요. 프로세스 순위는 작업 화면에서 확인하세요.\n");
+    s
+}
+
 fn timeline(run: &Run) -> String {
     let mut s =
         String::from("전체 기록   ·   각 구간이 끝난 시각 기준   ·   ◆ 표시는 증상 시각입니다.\n");
@@ -323,7 +384,7 @@ fn timeline(run: &Run) -> String {
                 for p in &a.top {
                     let mem = p
                         .memory
-                        .map(|(x, y)| format!("전용 {x:.1} MiB   상주 {y:.1} MiB"))
+                        .map(|(x, y)| format!("전용 커밋 {x:.1} MiB   공유 포함 상주 {y:.1} MiB"))
                         .unwrap_or_else(|| "메모리 확인 불가".into());
                     let _ = writeln!(s, "   {}   {:.2}%   {mem}", p.name, p.cpu);
                 }
@@ -346,13 +407,29 @@ impl Report {
         let stats = stats(&frames);
         let valid = frames.len();
         let details = format!(
-            "왜 이렇게 판단했나요?   ·   규칙 1\n{}\n\n{}{}\n1초보다 짧은 끊김, 장치별 작업 귀속, 외부 서비스 지연은 확인할 수 없습니다. 단일 관찰은 원인 확정의 근거가 되지 않습니다.",
+            "왜 이렇게 판단했나요?   ·   규칙 2\n{}\n\n{}{}\n1초보다 짧은 끊김, 장치별 작업 귀속, 외부 서비스 지연은 확인할 수 없습니다. 단일 관찰은 원인 확정의 근거가 되지 않습니다.",
             verdict.observations.join("\n"),
             verdict.evidence,
             quality(&run, &frames)
         );
         let env = environment.summary(&run);
-        let details = details + &env;
+        let mut details = details + &env;
+        let mut costs: Vec<_> = run
+            .frames
+            .iter()
+            .map(|f| f.cost)
+            .filter(|x| x.is_finite())
+            .collect();
+        costs.sort_by(f64::total_cmp);
+        if let Some(p) = costs.get((costs.len() * 95).div_ceil(100).saturating_sub(1)) {
+            let _ = writeln!(
+                details,
+                "수집 비용 p95 {p:.2} ms ({}개) · 공백 {:.1}%",
+                costs.len(),
+                (60 - valid) as f64 / 0.6
+            );
+        }
+        details.push_str(&overlap(&run));
         let mut shared = format!(
             "{product}   ·   읽기 전용 진단 요약\n경과 {:.2}초   유효 구간 {valid}개   표시 {}회   사건 {}개\n\n{}\n{}\n{}\n\n",
             run.elapsed,
@@ -368,37 +445,11 @@ impl Report {
             let _ = writeln!(shared, "{label}   {value}   {sub}");
         }
         shared.push_str("\n1초 간격 관찰입니다. 짧은 끊김과 외부 서비스 지연은 확인할 수 없습니다. 이 측정은 설정을 바꾸지 않습니다.");
-        shared.push_str("\n\n끊김 표시(시작 후 초) ");
-        for at in &run.marks {
-            let _ = write!(shared, " {at:.2}");
-        }
-        shared.push_str("\n초 | 전체 CPU% | 브라우저 CPU% | VM 호스트 CPU% | VM 프로세스 수 | 가용 MiB | 커밋 MiB | 페이지 출력/초 | 대기 스레드\n");
-        for (slot, f) in by_slot(&run).into_iter().enumerate() {
-            let Some(f) = f else {
-                let _ = writeln!(shared, "{} | 측정 공백", slot + 1);
-                continue;
-            };
-            let mem = f.mem.as_ref().ok();
-            let cell = |v: Option<f64>| number(v, 2, "");
-            let _ = writeln!(
-                shared,
-                "{} | {} | {} | {} | {} | {} | {} | {} | {}",
-                slot + 1,
-                cell(f.cpu.as_ref().ok().map(|c| c.total)),
-                cell(f.activity.cpu[0]),
-                cell(f.activity.cpu[1]),
-                f.activity.cpu[1]
-                    .map(|_| f.activity.n[1].to_string())
-                    .unwrap_or("미확인".into()),
-                cell(mem.map(|m| m.avail)),
-                cell(mem.map(|m| m.commit)),
-                cell(f.pages_out.as_ref().ok().copied()),
-                f.activity
-                    .queue
-                    .map(|q| q.to_string())
-                    .unwrap_or("미확인".into())
-            );
-        }
+        let _ = writeln!(
+            shared,
+            "\n측정 공백 {}개 · 개별 시각과 앱별 기록은 제외했습니다.",
+            SECONDS as usize - valid
+        );
         let timeline = timeline(&run);
         Self {
             run,

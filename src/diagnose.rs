@@ -77,17 +77,7 @@ impl Metric {
             Self::Memory => {
                 let m = f.mem.as_ref().ok()?;
                 let out = *f.pages_out.as_ref().ok()?;
-                let slow = f
-                    .disks
-                    .as_ref()
-                    .ok()?
-                    .values()
-                    .filter_map(|d| d.both())
-                    .any(|i| i.count >= 3 && i.millis >= 20. * i.count as f64);
-                Value::new(
-                    out,
-                    m.avail < m.total * 0.08 && m.commit > m.limit * 0.85 && out >= 100. && slow,
-                )
+                Value::new(out, m.total > 0. && m.avail < m.total * 0.08 && out >= 100.)
             }
             Self::Link(i) => {
                 let t = f.links.as_ref().ok()?.get(&i)?.stats.as_ref().ok()?;
@@ -181,12 +171,24 @@ impl Input {
         let work = frames
             .iter()
             .map(|f| {
-                let top = (*f)?.apps.as_ref().ok()?.top.first()?;
-                if top.cpu < 5. {
+                let a = (*f)?.apps.as_ref().ok()?;
+                if a.valid == 0 || a.book.truncated > 0 {
                     return None;
                 }
+                let g = &a.book.groups;
+                let signature = (
+                    &a.book.vm,
+                    g[0].n / 5,
+                    g[2].n / 3,
+                    g[3].n.min(2),
+                    g[4].n.min(2),
+                    a.top
+                        .first()
+                        .filter(|p| p.cpu >= 5. && g.iter().all(|g| g.n == 0))
+                        .map(|p| &p.name),
+                );
                 let n = names.len();
-                Some(*names.entry(&top.name).or_insert(n))
+                Some(*names.entry(signature).or_insert(n))
             })
             .collect();
         Self {
@@ -211,7 +213,7 @@ fn average<'a>(points: impl Iterator<Item = &'a Value>) -> Option<(f64, usize)> 
         weight += p.weight;
         n += 1
     }
-    (weight > 0.).then(|| (sum / weight, n))
+    (weight > 0.).then_some((sum / weight, n))
 }
 fn persistent(points: &[Option<Value>]) -> bool {
     points
@@ -226,7 +228,7 @@ pub fn analyze(run: &Run) -> Verdict {
                 && (f.cpu.is_err()
                     || f.mem.is_err()
                     || f.apps.is_err()
-                    || f.disks.is_err()
+                    || (f.disks.is_err() && !run.frames.iter().any(|s| s.disks.is_ok()))
                     || f.links.is_err())
         })
     {
@@ -234,7 +236,99 @@ pub fn analyze(run: &Run) -> Verdict {
         v.observations
             .push("빠진 값은 전체 기록에서 확인하세요.".into());
     }
+    sustained(run, &mut v);
     v
+}
+
+// 연속 5개 유효 표본에서만 지속 상태를 보고한다. 사건 연관성은 별도로 판정한다.
+fn sustained(run: &Run, v: &mut Verdict) {
+    let mut found = [false; 6];
+    for w in run.frames.windows(5) {
+        if w.iter().any(|f| f.gap.is_some()) || w[4].slot != w[0].slot + 4 {
+            continue;
+        }
+        let all = |p: fn(&Frame) -> bool| w.iter().all(p);
+        found[0] |= all(|f| {
+            f.mem
+                .as_ref()
+                .is_ok_and(|m| m.limit > 0. && m.commit >= m.limit * 0.95)
+        });
+        found[1] |= all(|f| Metric::Memory.read(f).is_some_and(|p| p.active))
+            && w.windows(2)
+                .filter(|p| p[0].mem.as_ref().unwrap().avail > p[1].mem.as_ref().unwrap().avail)
+                .count()
+                >= 3;
+        found[2] |= all(|f| {
+            f.cpu.as_ref().is_ok_and(|c| c.total >= 85.) && f.activity.queue.is_some_and(|q| q >= 2)
+        });
+        found[3] |= w[0].disks.as_ref().is_ok_and(|ds| {
+            ds.keys().any(|&id| {
+                w.iter()
+                    .all(|f| Metric::Disk(id).read(f).is_some_and(|p| p.active))
+            })
+        });
+        found[4] |= w[0].cpu.as_ref().is_ok_and(|c| {
+            (0..c.cores.len()).any(|k| {
+                w.iter()
+                    .all(|f| Metric::Core(k).read(f).is_some_and(|p| p.active))
+            })
+        });
+        found[5] |= all(|f| {
+            f.pages_in.as_ref().is_ok_and(|&n| n >= 100.)
+                && f.pages_out.as_ref().is_ok_and(|&n| n < 100.)
+        });
+    }
+    let hints = [
+        (
+            "새 메모리 할당에 여유가 적어요",
+            "커밋 한도 95% 이상 · 물리 RAM 여유와 별개입니다.",
+            "작업 화면에서 전용 커밋이 늘어난 그룹을 확인하세요.",
+        ),
+        (
+            "물리 메모리 압박이 이어졌어요",
+            "가용 8% 미만, 반복 하락과 페이지 출력 100쪽/초 이상 · 디스크가 빨라도 나타납니다.",
+            "현재 작업을 유지하고 다음 대형 작업만 늦춰 보세요.",
+        ),
+        (
+            "CPU 작업이 줄을 섰어요",
+            "전체 CPU 85% 이상과 대기 스레드 2개 이상",
+            "다음 무거운 작업 하나만 시차를 두고 시작해 보세요.",
+        ),
+        (
+            "저장장치 응답이 늦어졌어요",
+            "같은 장치에서 20ms 이상, 요청 3건 이상과 대기열 1 이상 · 남은 용량과 별개입니다.",
+            "다음 대량 복사만 나중에 시작해 보세요.",
+        ),
+        (
+            "한 논리 CPU에 일이 몰렸어요",
+            "같은 논리 CPU 90% 이상 · 실행 흐름의 이동과 원인은 미확인입니다.",
+            "같은 일을 할 때 끊긴 순간을 표시하세요.",
+        ),
+        (
+            "페이지 입력이 이어졌어요",
+            "입력 100쪽/초 이상 · 앱 시작이나 파일 매핑도 가능해요. 페이지 파일 부족은 미확인입니다.",
+            "앱을 연 직후였는지 확인하세요.",
+        ),
+    ];
+    let mut first = true;
+    for (i, (title, reason, next)) in hints.into_iter().enumerate() {
+        if !found[i] || (i == 4 && found[2]) {
+            continue;
+        }
+        let _ = writeln!(v.evidence, "\n지속 관측 (5초 이상)  {reason}");
+        if first
+            && run.marks.is_empty()
+            && (v.title == "지금은 바꿀 설정이 없습니다"
+                || v.title == "일부 지표를 확인할 수 없어요")
+        {
+            v.title = title.into();
+            v.next = next.into();
+            first = false;
+        }
+        if run.marks.is_empty() && v.observations.len() < 3 {
+            v.observations.push(format!("지속 관측  ·  {reason}"))
+        }
+    }
 }
 
 fn decide(input: &Input) -> Verdict {
@@ -262,7 +356,7 @@ fn decide(input: &Input) -> Verdict {
         .collect();
     let _ = writeln!(
         v.evidence,
-        "표시 전 10초부터 이후 5초까지를 제외한 {}개 구간에서 비교 대상을 골랐습니다. 전체 CPU의 5% 이상을 쓴 상위 앱이 표시 구간의 절반 이상에서 같으면 그 앱이 바쁜 구간끼리 비교합니다. 그 외에는 상위 앱이 5% 미만인 구간을 사용합니다.",
+        "표시 전 10초부터 이후 5초까지를 제외한 {}개 구간에서 비교 대상을 골랐습니다. 같은 VM 호스트 프로세스와 비슷한 브라우저·개발·컴파일·시험 프로세스 수를 비교합니다. 활동량과 작업 내용 일치는 미확인입니다.",
         control.len()
     );
     if ranges
@@ -300,6 +394,7 @@ fn decide(input: &Input) -> Verdict {
             .max_by_key(|p| p.1)
             .filter(|p| p.1 * 2 >= b - a)
             .map(|p| p.0);
+        let unknown = dominant.is_none() || input.work[a..b].contains(&None);
         let baseline: Vec<_> = control
             .iter()
             .copied()
@@ -314,10 +409,14 @@ fn decide(input: &Input) -> Verdict {
             b - a,
             baseline.len()
         );
+        if unknown {
+            v.evidence
+                .push_str("작업 구성 미확인 · 아래 차이는 참고용이며 후보에서 제외합니다.\n");
+        }
         if baseline.len() < 5 {
             other = true;
             v.evidence
-                .push_str("다른 조건 · 상위 앱 부하가 유사한 비교 구간이 부족합니다.\n");
+                .push_str("다른 조건 · 작업 구성이 유사한 비교 구간이 부족합니다.\n");
             continue;
         }
         for (&m, points) in &input.series {
@@ -350,7 +449,7 @@ fn decide(input: &Input) -> Verdict {
                 m.label()
             );
             let _ = writeln!(v.evidence, "{line}");
-            if persistent(target) && m.increased(x, base) {
+            if !unknown && persistent(target) && m.increased(x, base) {
                 hits.entry(m).or_default().push(line);
             }
         }
@@ -394,7 +493,7 @@ fn decide(input: &Input) -> Verdict {
             Metric::Total | Metric::Core(_) => {
                 "같은 작업에서 상위 앱의 CPU 사용이 다시 겹치는지 확인하세요."
             }
-            Metric::Memory => "동시에 쓰는 앱 수만 달리해 다시 측정해 보세요.",
+            Metric::Memory => "기존 작업은 유지하고 다음 작업 시작만 늦춰 보세요.",
             Metric::Disk(_) => "다음 측정에서 저장 작업이 겹친 시각을 확인하세요.",
             Metric::Link(_) => "같은 연결에서 오류와 끊김이 다시 겹치는지 확인하세요.",
         }
