@@ -73,8 +73,7 @@ impl Point {
 struct Trial {
     seconds: f64,
     units: f64,
-    resume: f64,
-    input: f64,
+    delay: Option<(f64, f64)>,
 }
 impl Trial {
     fn parse(raw: &str) -> Option<Self> {
@@ -85,25 +84,31 @@ impl Trial {
                 .ok()
                 .filter(|n| n.is_finite() && *n >= 0.001 && *n <= 1e9)
         };
+        let seconds = next()?;
+        let units = next()?;
+        let delay = if raw.split_whitespace().count() == 2 {
+            None
+        } else {
+            Some((next()?, next()?))
+        };
         let t = Self {
-            seconds: next()?,
-            units: next()?,
-            resume: next()?,
-            input: next()?,
+            seconds,
+            units,
+            delay,
         };
         (v.next().is_none() && t.units.fract() == 0.).then_some(t)
     }
     fn change(self, base: Self) -> i8 {
+        let pair = self.delay.zip(base.delay);
         if self.seconds > base.seconds * 1.03
-            || self.resume > base.resume * 1.1
-            || self.input > base.input * 1.1
+            || pair.is_some_and(|((r, i), (a, b))| r > a * 1.1 || i > b * 1.1)
         {
-            -1
-        } else {
-            i8::from(self.seconds <= base.seconds * 0.9)
-                | i8::from(self.resume <= base.resume * 0.9) << 1
-                | i8::from(self.input <= base.input * 0.9) << 2
+            return -1;
         }
+        i8::from(self.seconds <= base.seconds * 0.9)
+            | pair.map_or(0, |((r, i), (a, b))| {
+                (i8::from(r <= a * 0.9) << 1) | (i8::from(i <= b * 0.9) << 2)
+            })
     }
 }
 #[derive(Default)]
@@ -113,11 +118,35 @@ pub struct Study {
     points: [Option<Point>; 5],
     trials: [Option<Trial>; 5],
     interrupted: bool,
+    returned: Option<f64>,
+    after: Option<Trial>,
     pub index: usize,
     pub confirmed: bool,
     pub note: String,
 }
 impl Study {
+    pub fn returned(&self) -> bool {
+        self.returned.is_some()
+    }
+    pub fn revert(&mut self, now: f64) {
+        if let Some(origin) = self.origin
+            && now >= origin
+            && !self.returned()
+        {
+            self.returned = Some(now - origin);
+            self.index = 5;
+            self.confirmed = false;
+            self.note =
+                "직접 되돌린 시각만 기록했습니다. 같은 양을 다시 실행하고 수치를 입력하세요."
+                    .into();
+        }
+    }
+    pub fn advance(&mut self) {
+        self.index = (self.index + 1) % if self.returned() { 6 } else { 5 };
+    }
+    fn label(&self) -> &'static str {
+        LABEL.get(self.index).copied().unwrap_or("원복 후")
+    }
     pub fn started(&self) -> bool {
         self.origin.is_some()
     }
@@ -144,7 +173,7 @@ impl Study {
     pub fn observe(&mut self, f: &Frame) {
         let Some(start) = self.origin else { return };
         let dt = f.at - start;
-        if !(0. ..=606.).contains(&dt) || self.points[4].is_some() {
+        if self.returned() || !(0. ..=606.).contains(&dt) || self.points[4].is_some() {
             return;
         }
         if f.gap.is_some() {
@@ -163,11 +192,15 @@ impl Study {
     }
     pub fn set(&mut self, raw: &str) {
         if let Some(t) = Trial::parse(raw) {
-            self.trials[self.index] = Some(t);
+            if let Some(slot) = self.trials.get_mut(self.index) {
+                *slot = Some(t)
+            } else {
+                self.after = Some(t)
+            }
             self.confirmed = false;
-            self.note = format!("{} 기록 반영 · 조건을 다시 확인하세요.", LABEL[self.index]);
+            self.note = format!("{} 기록 반영 · 조건을 다시 확인하세요.", self.label());
         } else {
-            self.note = "양수 네 개를 공백으로 구분하세요. 건수는 정수입니다.".into()
+            self.note = "양수 네 개를 공백으로 구분하세요. 지연을 모르면 앞 두 값만 입력하세요. 건수는 정수입니다.".into()
         }
     }
     fn verdict(&self) -> &'static str {
@@ -213,6 +246,74 @@ impl Study {
     }
     pub fn text(&self, active: bool) -> String {
         let mut s = format!("{}\n{}\n", self.verdict(), self.note);
+        if self
+            .trials
+            .iter()
+            .flatten()
+            .chain(self.after.iter())
+            .any(|t| t.delay.is_none())
+        {
+            s.push_str("완료 시간 기준 · 일부 복귀와 입력 부작용 미확인\n");
+        }
+        if let Some(at) = self.returned {
+            let _ = writeln!(s, "+{at:.1}초 원복 표시 · 이후는 효과 비교에서 제외합니다.");
+            if let Some(b) = self.after {
+                let _ = write!(
+                    s,
+                    "원복 후 {}건 · {:.3}초 · {:.2}건/초",
+                    b.units,
+                    b.seconds,
+                    b.units / b.seconds
+                );
+                if let Some(a) = self.trials[0].filter(|a| a.units == b.units && self.confirmed) {
+                    let _ = writeln!(
+                        s,
+                        " · 처음 대비 {:+.1}% · {}",
+                        100. * (b.seconds / a.seconds - 1.),
+                        if b.change(a) < 0 {
+                            "악화 잔존 후보"
+                        } else {
+                            "원상복구 여부는 직접 확인"
+                        }
+                    );
+                } else {
+                    s.push_str(" · 작업량·조건 확인 필요\n");
+                }
+            }
+        } else if self.started() {
+            s.push_str("악화되면 다음 실행부터 원래 조건을 쓰세요. 직접 되돌린 뒤 표시하면 추적이 끝나요.\n");
+        }
+        if self.confirmed
+            && let Some(base) = self.trials[0]
+        {
+            let mut mask = 7;
+            let mut last = None;
+            for i in 1..5 {
+                let (Some(p), Some(t)) = (&self.points[i], self.trials[i]) else {
+                    break;
+                };
+                if self.interrupted
+                    || t.units != base.units
+                    || t.change(base) <= 0
+                    || self.points[0].as_ref().is_none_or(|a| {
+                        a.power.is_none() || a.vm.is_none() || p.power != a.power || a.vm != p.vm
+                    })
+                {
+                    break;
+                }
+                mask &= t.change(base);
+                if mask == 0 {
+                    break;
+                }
+                last = Some(p.time);
+            }
+            if let Some(at) = last {
+                let _ = writeln!(
+                    s,
+                    "직후부터 같은 항목에서 개선을 본 마지막 확인점 +{at:.1}초 · 사이 시간은 미측정"
+                );
+            }
+        }
         if !self.started() {
             s.push_str("30분 이상 관찰을 켜고 새 작업의 시작 시점 등 한 가지만 바꿀 때 ‘조치 표시’를 누르세요. 10분간 관찰합니다.\n")
         } else if !active && self.points[4].is_none() {
@@ -220,8 +321,8 @@ impl Study {
         }
         let _ = writeln!(
             s,
-            "입력 대상  {}  ·  완료 초 / 처리 건수 / 복귀 ms / 입력 지연 ms\n예시  12 100 80 5   (선택 입력 · 같은 성공 작업만)",
-            LABEL[self.index]
+            "입력 대상  {}  ·  완료 초 / 처리 건수 / 복귀 ms / 입력 지연 ms\n예시  12 100 80 5   ·   지연을 모르면 12 100 만 입력",
+            self.label()
         );
         s.push_str("시점  ·  경과 초  /  CPU %  /  가용·커밋·선택 그룹 전용 상주 MiB\n           디스크 읽기 MiB/s  /  읽기 ms  /  페이지 입력 수/s\n");
         let val = |v: Option<f64>| v.map_or_else(|| "—".into(), |x| format!("{x:.2}"));
@@ -245,12 +346,13 @@ impl Study {
             if let Some(t) = self.trials[i] {
                 let _ = writeln!(
                     s,
-                    "직접 기록  {}초 · {}건 · {:.2}건/초 · 복귀 {}ms · 입력 {}ms",
+                    "직접 기록  {}초 · {}건 · {:.2}건/초 · {}",
                     t.seconds,
                     t.units,
                     t.units / t.seconds,
-                    t.resume,
-                    t.input
+                    t.delay.map_or("지연 미확인".into(), |(r, i)| format!(
+                        "복귀 {r}ms · 입력 {i}ms"
+                    ))
                 );
             }
         }
@@ -318,6 +420,23 @@ mod tests {
         assert!(s.verdict().contains("미확인"));
         s.points[2] = None;
         assert!(s.verdict().contains("미확인"));
+    }
+    #[test]
+    fn d03_rollback_and_missing_latency() {
+        let mut s = Study {
+            origin: Some(7.),
+            ..Default::default()
+        };
+        s.set("20 100");
+        s.revert(27.);
+        s.set("25 100");
+        s.confirmed = true;
+        assert!(s.text(true).contains("악화 잔존"));
+        assert!(s.text(true).contains("부작용 미확인"));
+        s.observe(&crate::tests::fixture().frames[9]);
+        assert!(s.points[1].is_none());
+        s.advance();
+        assert_eq!(s.index, 0);
     }
     #[test]
     fn c03_time_windows() {

@@ -61,16 +61,16 @@ impl Tools {
                         .as_ref()
                         .is_ok_and(|a| a.book.groups[7].total[0].is_some_and(|v| v > 1.))
             });
-            s.control.busy.store(
+            s.set_busy(
                 measure
                     || self.hidden
                     || (session.watch.is_some() && (session.gate.state != Load::Clear || own)),
-                Release,
             );
         }
     }
-    fn poll(&mut self, measure: bool) -> bool {
-        let mut update = self.session.poll();
+    fn poll(&mut self, measure: bool, page: Page) -> bool {
+        let session_changed = self.session.poll();
+        let mut update = false;
         self.busy(measure);
         if let Some(scan) = &self.scan {
             /* worker reports only transitions and file count */
@@ -125,7 +125,11 @@ impl Tools {
                 }
             }
         }
-        update
+        if page == Page::Space {
+            update
+        } else {
+            session_changed
+        }
     }
 }
 impl State {
@@ -140,7 +144,11 @@ impl State {
                 } else {
                     "바로 아래 파일만"
                 };
-                let mut text = format!("{}\n\n", storage::summary());
+                let mut text = if tools.scan.is_some() {
+                    "C 드라이브 분석 중 · 끝나면 남은 공간을 갱신합니다.\n\n".into()
+                } else {
+                    format!("{}\n\n", storage::summary())
+                };
                 if tools.planned {
                     let _ = writeln!(
                         text,
@@ -172,11 +180,11 @@ impl State {
                     TYPES[t.kind],
                     METHODS[t.method],
                     t.limit,
-                    session.gate.hint(),
+                    session.advice(),
                     t.message
                 );
                 if let Some(latest) = session.recent.back() {
-                    if session.gate.state != Load::Clear {
+                    if session.admission() != Load::Clear {
                         s.push_str(&crate::collect::pulse::describe(
                             session.recent.iter().filter(|v| v.at > latest.at - 15.),
                         ));
@@ -277,6 +285,8 @@ impl State {
             Page::Effect => {
                 if t.session.watch.is_some() && !t.session.study.started() {
                     v.push((A, "조치 표시"));
+                } else if t.session.watch.is_some() && !t.session.study.returned() {
+                    v.push((E, "원복 표시"));
                 }
                 v.extend([
                     (B, "시점 변경"),
@@ -462,7 +472,7 @@ impl State {
             self.tools.session.watch.is_some(),
             self.tools.session.task.active(),
         );
-        let changed = self.tools.poll(self.job.is_some());
+        let changed = self.tools.poll(self.job.is_some(), self.page);
         let after = (
             self.tools.scan.is_some(),
             self.tools.session.watch.is_some(),
@@ -563,7 +573,13 @@ impl State {
                 }
             }
             (Page::Effect, B) => {
-                s.study.index = (s.study.index + 1) % 5;
+                s.study.advance();
+            }
+            (Page::Effect, E) => {
+                if let Some(watch) = &s.watch {
+                    s.study
+                        .revert(now.duration_since(watch.start).as_secs_f64());
+                }
             }
             (Page::Effect, C) => {
                 s.study.confirmed = !s.study.confirmed;
@@ -693,11 +709,13 @@ impl State {
             (Page::Space, C) => {
                 if let Some(a) = &t.scan {
                     a.control.manual.fetch_xor(true, Release);
+                    a.wake();
                 }
             }
             (Page::Space, D) => {
                 if let Some(a) = &t.scan {
                     a.control.cancel.store(true, Release);
+                    a.wake();
                     t.storage_text = "취소 요청 · 작업자 종료 확인 중".into()
                 }
             }

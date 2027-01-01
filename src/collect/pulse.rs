@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 pub fn describe<'a>(frames: impl Iterator<Item = &'a Frame>) -> String {
     let mut peaks = [0.; 3];
-    let mut busy = [0usize; 7];
+    let mut busy = [0usize; 9];
     let mut n = 0;
     let mut missing = 0;
     let mut delayed = 0;
@@ -62,6 +62,12 @@ pub fn describe<'a>(frames: impl Iterator<Item = &'a Frame>) -> String {
             if active(3) && g[3].n >= 2 {
                 busy[5] += 1;
             }
+            if active(2) && active(3) {
+                busy[7] += 1
+            }
+            if active(1) && (active(0) || active(4)) && (active(2) || active(3)) {
+                busy[8] += 1
+            }
             if active(5) || active(6) {
                 busy[6] += 1
             }
@@ -85,13 +91,13 @@ pub fn describe<'a>(frames: impl Iterator<Item = &'a Frame>) -> String {
         } else if busy[2] > 0 {
             "느린 디스크 요청이 있었어요. 새 복사·빌드는 조금 미뤄 보세요."
         } else if busy[1] > 0 {
-            "CPU 대기가 있어요. 새 작업의 병렬도를 낮춰 보세요."
+            "CPU 대기가 있어요. 새 빌드의 시작을 늦추고 대기가 풀리는지 보세요."
         } else if busy[0] > 0 {
             "전체 CPU에 여유가 있어도 한 스레드는 기다릴 수 있어요."
         } else if busy[5] > 0 {
-            "빌드 도구가 여러 개예요. 다음 빌드의 동시 실행 수를 확인하세요."
+            "빌드 도구가 여럿이지만 함께 실행됐다는 이유만으로 바꿀 필요는 없어요."
         } else if busy[4] > 0 {
-            "브라우저와 VM이 같이 활동했어요. 다음 실행 시점을 나눠 보세요."
+            "브라우저와 VM이 같이 활동했어요. 불편이 없다면 유지하세요."
         } else {
             "뚜렷한 병목은 미확인입니다. 짧은 끊김은 1분 측정에서 표시하세요."
         },
@@ -118,6 +124,8 @@ pub fn describe<'a>(frames: impl Iterator<Item = &'a Frame>) -> String {
         ("브라우저와 VM 동시 활동", 4),
         ("컴파일·링크 여러 개", 5),
         ("Windows·보안·동기화 활동", 6),
+        ("개발과 빌드", 7),
+        ("VM·브라우저·개발 동시 활동", 8),
     ] {
         if busy[i] > 0 {
             labels.push(format!("{label} {}회", busy[i]));

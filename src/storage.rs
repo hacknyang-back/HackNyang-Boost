@@ -121,6 +121,11 @@ fn open(parent: &File, name: &[u16], dir: bool) -> Option<File> {
         return None;
     }
     let file = unsafe { File::from_raw_handle(h) };
+    // A non-directory handle is never traversed. account() already checks
+    // its handle attributes, type and size before counting it.
+    if !dir {
+        return Some(file);
+    }
     let m = file
         .metadata()
         .inspect_err(|_e| {
@@ -157,23 +162,64 @@ fn root(path: &Path) -> Option<File> {
     }
     Some(f)
 }
+fn disk_image(n: &str) -> bool {
+    [".vmdk", ".vhdx", ".vhd", ".vmx", ".vmsn", ".vmsd", ".avhdx"]
+        .iter()
+        .any(|e| n.ends_with(e))
+}
+fn entry_category(name: &[u16], folder: bool, parent: usize) -> usize {
+    if matches!(parent, 2 | 4) {
+        return parent;
+    }
+    if folder {
+        return category(&String::from_utf16_lossy(name), parent);
+    }
+    // Preserve protected names such as a worktree's .git file. A file named
+    // "target" on its own does not establish a build directory.
+    let mut buf = [0u8; 12];
+    let tail = &name[name.len().saturating_sub(buf.len())..];
+    for (out, &ch) in buf.iter_mut().zip(tail) {
+        *out = if ch < 128 {
+            (ch as u8).to_ascii_lowercase()
+        } else {
+            b'?'
+        };
+    }
+    let n = std::str::from_utf8(&buf[..tail.len()]).unwrap_or_default();
+    if name.len() == tail.len() && protected(n) {
+        4
+    } else if disk_image(n) {
+        2
+    } else {
+        parent
+    }
+}
+fn protected(n: &str) -> bool {
+    matches!(
+        n,
+        ".git"
+            | ".codex"
+            | ".claude"
+            | "backup"
+            | "onedrive"
+            | "downloads"
+            | "documents"
+            | "pictures"
+            | "user data"
+            | ".ssh"
+    )
+}
 fn category(name: &str, parent: usize) -> usize {
-    let n = name.to_ascii_lowercase();
     if parent == 4 || parent == 2 {
         return parent;
     }
+    let n = name.to_ascii_lowercase();
     match n.as_str() {
-        ".git" | ".codex" | ".claude" | "backup" | "onedrive" | "downloads" | "documents"
-        | "pictures" | "user data" | ".ssh" => 4,
+        _ if protected(&n) => 4,
         "target" | "node_modules" | "npm-cache" | ".pnpm-store" | "pip" | "uv"
         | "ms-playwright" | "go-build" | ".cargo" => 1,
         "temp" | "tmp" => 0,
-        _ if [".vmdk", ".vhdx", ".vhd", ".vmx", ".vmsn", ".vmsd", ".avhdx"]
-            .iter()
-            .any(|e| n.ends_with(e)) =>
-        {
-            2
-        }
+        _ if disk_image(&n) => 2,
         _ => parent,
     }
 }
@@ -194,6 +240,10 @@ pub struct ResultSet {
     by: [u64; 5],
     free: Option<u64>,
     seconds: u64,
+    wall_ms: u64,
+    pause_ms: u64,
+    thin: usize,
+    protected_skips: usize,
     when: u64,
     pub done: bool,
     pub saved: Option<Result<Option<Box<ResultSet>>, &'static str>>,
@@ -245,6 +295,25 @@ impl ResultSet {
             mib(self.linked),
             self.duplicates
         );
+        let _ = writeln!(
+            s,
+            "경과 {}ms · 일시정지·양보 대기 {}ms · 압축·희소 {}개 · 링크 경계·오프라인 등 제외 {}개",
+            self.wall_ms, self.pause_ms, self.thin, self.protected_skips
+        );
+        if self.duplicates > 0 {
+            let _ = writeln!(
+                s,
+                "중복 링크 할당 {:.2} MiB는 고유 합계에서 한 번만 셉니다. 범주별 증감은 링크 순서에 따라 달라질 수 있어요.",
+                mib(self.allocated.saturating_sub(self.unique))
+            );
+        }
+        if self.logical > self.allocated && self.thin > 0 {
+            let _ = writeln!(
+                s,
+                "논리 크기가 할당보다 {:.2} MiB 큽니다. 압축을 풀거나 다른 곳에 복사할 때 주의하세요.",
+                mib(self.logical - self.allocated)
+            );
+        }
         if let Some(p) = prev.filter(|p| self.comparable(p)) {
             let delta = self.unique as f64 - p.unique as f64;
             let _ = writeln!(
@@ -315,10 +384,22 @@ pub struct Control {
 pub struct Scan {
     pub control: Arc<Control>,
     pub rx: Receiver<ResultSet>,
+    worker: thread::Thread,
+}
+impl Scan {
+    pub fn wake(&self) {
+        self.worker.unpark();
+    }
+    pub fn set_busy(&self, busy: bool) {
+        if self.control.busy.swap(busy, Ordering::AcqRel) != busy {
+            self.wake();
+        }
+    }
 }
 impl Drop for Scan {
     fn drop(&mut self) {
-        self.control.cancel.store(true, Ordering::Release)
+        self.control.cancel.store(true, Ordering::Release);
+        self.wake();
     }
 }
 struct Worker<'a> {
@@ -330,6 +411,7 @@ struct Worker<'a> {
     check: Instant,
     blocked: bool,
     slice: Instant,
+    chunk: usize,
 }
 fn powered() -> bool {
     let mut a = SYSTEM_POWER_STATUS::default();
@@ -364,21 +446,32 @@ impl Worker<'_> {
                 || self.ctl.manual.load(Ordering::Acquire)
                 || self.ctl.busy.load(Ordering::Acquire))
             {
-                break;
+                self.ctl.waiting.store(false, Ordering::Release);
+                // Recheck pause/cancel after waking, before starting the next entry.
+                // Windows may round a timed park up to an entire timer tick.
+                // Offer the core frequently, but only pay a timed park per batch.
+                if self.chunk >= 192 {
+                    thread::park_timeout(Duration::from_millis(2));
+                    self.slice = Instant::now();
+                    self.chunk = 0;
+                    continue;
+                }
+                if self.slice.elapsed() >= Duration::from_millis(4) {
+                    thread::yield_now();
+                    self.slice = Instant::now();
+                    continue;
+                }
+                self.ticks += 1;
+                self.chunk += 1;
+                return self.ticks <= 250000;
             }
             self.ctl.waiting.store(true, Ordering::Release);
-            thread::sleep(Duration::from_millis(75));
-        }
-        self.ctl.waiting.store(false, Ordering::Release);
-        self.ticks += 1;
-        if self.ticks.is_multiple_of(64) {
-            thread::sleep(Duration::from_millis(5));
+            let waited = Instant::now();
+            thread::park_timeout(Duration::from_millis(75));
+            self.out.pause_ms += waited.elapsed().as_millis() as u64;
             self.slice = Instant::now();
-        } else if self.slice.elapsed() >= Duration::from_millis(4) {
-            thread::yield_now();
-            self.slice = Instant::now();
+            self.chunk = 0;
         }
-        self.ticks <= 250000
     }
     fn walk(&mut self, dir: &File, depth: usize, group: usize) -> bool {
         if depth > 32 {
@@ -386,7 +479,7 @@ impl Worker<'_> {
             return true;
         }
         let before = dir.metadata().and_then(|m| m.modified()).ok();
-        let mut block = vec![0u64; 2048];
+        let mut block = vec![0u64; if depth == 0 { 8192 } else { 2048 }];
         loop {
             if !self.step() {
                 return false;
@@ -427,6 +520,7 @@ impl Worker<'_> {
                 if name != [46] && name != [46, 46] {
                     let folder = row.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
                     if row.FileAttributes & SKIP != 0 {
+                        self.out.protected_skips += 1;
                         self.out.skipped += 1
                     } else if folder && !self.out.deep {
                         self.out.shallow += 1
@@ -435,7 +529,7 @@ impl Worker<'_> {
                         && id.1 == row.FileId.Identifier
                         && Some(id.0) == self.out.scope.map(|s| s.0)
                     {
-                        let k = category(&String::from_utf16_lossy(name), group);
+                        let k = entry_category(name, folder, group);
                         if folder {
                             let prior = self.out.unique;
                             if !self.walk(&f, depth + 1, k) {
@@ -473,7 +567,7 @@ impl Worker<'_> {
             || v.EndOfFile < 0
             || v.NumberOfLinks == 0
             || b.LastWriteTime != row.LastWriteTime
-            || b.FileAttributes & SKIP != 0
+            || b.FileAttributes & (SKIP | FILE_ATTRIBUTE_DIRECTORY) != 0
             || self.seen.len() >= LIMIT
         {
             return false;
@@ -483,6 +577,7 @@ impl Worker<'_> {
                 let Some(c): Option<FILE_COMPRESSION_INFO> = info(f, FileCompressionInfo) else {
                     return false;
                 };
+                self.out.thin += 1;
                 c.CompressedFileSize
             } else {
                 v.AllocationSize
@@ -557,7 +652,7 @@ pub fn scan(path: PathBuf, deep: bool, busy: bool, save: bool) -> std::io::Resul
     control.busy.store(busy, Ordering::Release);
     let ctl = control.clone();
     let (tx, rx) = mpsc::sync_channel(1);
-    thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("공간 분석".into())
         .spawn(move || {
             let start = Instant::now();
@@ -573,6 +668,7 @@ pub fn scan(path: PathBuf, deep: bool, busy: bool, save: bool) -> std::io::Resul
                 check: start - Duration::from_secs(2),
                 blocked: true,
                 slice: start,
+                chunk: 0,
             };
             if w.step()
                 && let Some(dir) = root(&path)
@@ -588,6 +684,7 @@ pub fn scan(path: PathBuf, deep: bool, busy: bool, save: bool) -> std::io::Resul
             }
             w.out.free = volume().map(|v| v[2]);
             w.out.seconds = start.elapsed().as_secs();
+            w.out.wall_ms = start.elapsed().as_millis() as u64;
             w.out.when = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -597,7 +694,11 @@ pub fn scan(path: PathBuf, deep: bool, busy: bool, save: bool) -> std::io::Resul
             }
             let _ = tx.send(w.out);
         })?;
-    Ok(Scan { control, rx })
+    Ok(Scan {
+        control,
+        rx,
+        worker: handle.thread().clone(),
+    })
 }
 
 #[cfg(test)]
@@ -615,6 +716,17 @@ mod tests {
             ));
         fs::create_dir(&p).unwrap();
         p
+    }
+    #[test]
+    fn d06_entry_categories() {
+        let kind = |n: &str, dir, parent| {
+            entry_category(&n.encode_utf16().collect::<Vec<_>>(), dir, parent)
+        };
+        assert_eq!(kind("target", false, 3), 3);
+        assert_eq!(kind("TARGET", true, 3), 1);
+        assert_eq!(kind(".git", false, 1), 4);
+        assert_eq!(kind("긴이름이붙는가상머신.AVHDX", false, 1), 2);
+        assert_eq!(kind("test.VMDK", false, 4), 4);
     }
     #[test]
     fn b10_scope() {

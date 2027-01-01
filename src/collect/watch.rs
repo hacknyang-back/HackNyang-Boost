@@ -265,7 +265,8 @@ impl Session {
         while let Some(w) = &self.watch {
             match w.rx.try_recv() {
                 Ok(f) => {
-                    let load = load(&f);
+                    let stale = w.start.elapsed().as_secs_f64() - f.at > 5.;
+                    let load = if stale { Load::Unknown } else { load(&f) };
                     self.study.observe(&f);
                     if f.disks.as_ref().map_or(true, |d| {
                         d.is_empty() || d.values().any(|x| x.both().is_none())
@@ -282,7 +283,7 @@ impl Session {
                     {
                         self.gate = Gate::default()
                     }
-                    self.last = Some(Instant::now());
+                    self.last = Some(w.start + Duration::from_secs_f64(f.at));
                     self.samples += 1;
                     if f.dt < 1.5 {
                         self.fine += 1
@@ -294,24 +295,35 @@ impl Session {
                     } else {
                         self.valid_seconds += f.dt;
                     }
-                    self.task
-                        .tick(Instant::now(), self.gate.state, f.gap.is_some());
+                    let invalid = f.gap.is_some() || stale;
                     while self.recent.front().is_some_and(|old| f.at - old.at >= 120.)
                         || self.recent.len() >= 120
                     {
                         self.recent.pop_front();
                     }
                     self.recent.push_back(f);
+                    if self.task.active() {
+                        self.task.tick(Instant::now(), self.admission(), invalid);
+                    }
                     update = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    let stale = self.last.is_some_and(|t| t.elapsed().as_secs_f64() > 5.);
+                    let stale = self.last.unwrap_or(w.start).elapsed().as_secs_f64() > 5.;
                     if stale && self.gate.state != Load::Unknown {
                         update = true;
                         self.gate = Gate::default()
                     }
+                    if !self.task.active() {
+                        return update;
+                    }
                     let old = (self.task.ready, self.task.active());
-                    self.task.tick(Instant::now(), self.gate.state, stale);
+                    // No new frame arrived. Only the timeout and a stale sample can change readiness.
+                    let state = if self.task.ready && self.gate.state == Load::Clear {
+                        Load::Clear
+                    } else {
+                        Load::Unknown
+                    };
+                    self.task.tick(Instant::now(), state, stale);
                     return update || (self.task.ready, self.task.active()) != old;
                 }
                 Err(_) => {
@@ -321,6 +333,46 @@ impl Session {
             }
         }
         update
+    }
+    pub fn admission(&self) -> Load {
+        if self.gate.state != Load::Clear {
+            return self.gate.state;
+        }
+        let Some(end) = self.recent.back() else {
+            return Load::Unknown;
+        };
+        let samples = self.recent.iter().rev().take_while(|f| end.at - f.at < 15.);
+        let mut stable = 0.;
+        for f in samples {
+            if load(f) != Load::Clear || !headroom(f, self.task.kind) {
+                break;
+            }
+            stable += f.dt;
+        }
+        if stable >= 15. {
+            Load::Clear
+        } else {
+            Load::Unknown
+        }
+    }
+    pub fn advice(&self) -> String {
+        let hint = match self.admission() {
+            Load::Clear => "현재 15초 이상 여유 · 새로운 일 하나만 시작해 보세요.",
+            Load::Busy => "압박이 가라앉기 전에는 대형 작업을 미루세요.",
+            Load::Unknown => "최근 15초가 안정되기 전에는 시작 판단을 보류합니다.",
+        };
+        let tip = match self.task.kind {
+            0 => {
+                "빌드 · 컴파일 CPU 15% 미만을 확인해요. 기존 빌드가 바쁘면 기다리세요. 병렬도를 줄이면 전체 시간이 길어질 수 있어요."
+            }
+            1 => {
+                "복사 · 각 디스크 대기열 1 미만과 평균 10ms 미만을 확인해요. 대상 볼륨과 복사 크기는 직접 확인하세요."
+            }
+            _ => {
+                "앱 실행 · 가용 15% 이상과 커밋 85% 미만을 확인해요. 필요한 앱을 닫거나 강제로 비우지 마세요."
+            }
+        };
+        format!("{hint}\n{tip}")
     }
     pub fn text(&self, selected: u16) -> String {
         let mut s = if let Some(w) = &self.watch {
@@ -407,6 +459,26 @@ pub fn frame_text(f: &Frame, selected: u16) -> String {
         s.push_str("앱 목록 미확인")
     }
     s
+}
+fn headroom(f: &Frame, kind: usize) -> bool {
+    match kind {
+        0 => f.apps.as_ref().is_ok_and(|a| {
+            let g = a.book.groups[3];
+            a.book.truncated == 0 && (g.n == 0 || g.complete_cpu().is_some_and(|v| v < 15.))
+        }),
+        1 => f.disks.as_ref().is_ok_and(|ds| {
+            !ds.is_empty()
+                && ds.values().all(|d| {
+                    d.queue.as_ref().is_ok_and(|&v| v < 1.)
+                        && d.both()
+                            .is_some_and(|io| io.count == 0 || io.millis < 10. * io.count as f64)
+                })
+        }),
+        _ => f
+            .mem
+            .as_ref()
+            .is_ok_and(|m| m.avail >= m.total * 0.15 && m.commit < m.limit * 0.85),
+    }
 }
 pub const TYPES: [&str; 3] = ["새 빌드", "대용량 복사", "무거운 앱 열기"];
 pub const METHODS: [&str; 3] = ["이전처럼 시작", "시차 두기", "병렬도 줄이기"];
@@ -509,6 +581,26 @@ mod tests {
             let t = mark_deadline(a, a + Duration::from_millis(ms), end);
             assert_eq!(t, a + Duration::from_millis(ms.max(1000)));
         }
+    }
+    #[test]
+    fn d04_admission() {
+        let mut s = Session::default();
+        s.gate.state = Load::Clear;
+        for mut f in crate::tests::fixture().frames.into_iter().take(15) {
+            f.activity.queue = Some(0);
+            f.mem.as_mut().unwrap().avail = 1800.;
+            f.apps
+                .as_mut()
+                .unwrap()
+                .book
+                .add((9, 1), "test", 3, [Some(20.); 5]);
+            s.recent.push_back(f);
+        }
+        assert_eq!(s.admission(), Load::Unknown);
+        s.task.kind = 1;
+        assert_eq!(s.admission(), Load::Clear);
+        s.task.kind = 2;
+        assert_eq!(s.admission(), Load::Unknown);
     }
     #[test]
     fn b14_transition() {
