@@ -8,10 +8,23 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: 'C:\boost-check'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      # History deliberately requires C:. Hosted checkout is on D:.
+      - name: Stage tracked sources on the supported volume
+        working-directory: ${{ github.workspace }}
+        run: |
+          $src = New-Item -ItemType Directory -Path 'C:\boost-check' -ErrorAction Stop
+          $archive = Join-Path $env:RUNNER_TEMP 'boost-check.tar'
+          git archive -o $archive HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          tar -xf $archive -C $src.FullName
       - run: cargo test --locked
       - run: cargo test --locked --features isolated
       - run: cargo test --locked --features authorized-t01
