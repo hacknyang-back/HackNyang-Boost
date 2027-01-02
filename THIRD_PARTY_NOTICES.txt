@@ -1,4 +1,4 @@
-부스트냥 0.1.0-preview.3 · 소스 및 빌드 의존성 고지
+부스트냥 0.2.0-preview.1 · 소스 및 빌드 의존성 고지
 Windows 바인딩과 빌드 도구의 MIT 라이선스를 선택했습니다. unicode-ident에는 Unicode 라이선스도 적용됩니다.
 https://github.com/microsoft/windows-rs
 

@@ -41,6 +41,9 @@ pub struct Db(IWbemServices);
 pub struct Row(IWbemClassObject);
 impl Db {
     pub fn rows(&self, sql: &str) -> Option<Vec<Row>> {
+        if super::cancelled() {
+            return None;
+        }
         let mut out = vec![];
         unsafe {
             let rows = self
@@ -52,10 +55,14 @@ impl Db {
                     None,
                 )
                 .ok()?;
+            let since = std::time::Instant::now();
             loop {
+                if super::cancelled() || since.elapsed().as_secs() >= 2 {
+                    return None;
+                }
                 let mut buf = [None];
                 let mut count = 0;
-                let hr = rows.Next(6000, &mut buf, &mut count);
+                let hr = rows.Next(1500, &mut buf, &mut count);
                 if hr.0 == WBEM_S_FALSE.0 && count == 0 {
                     return Some(out);
                 }

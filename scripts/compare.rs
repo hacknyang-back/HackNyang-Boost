@@ -14,6 +14,8 @@ fn main() {
     let mut reference: [Vec<f64>; 10] = Default::default();
     let mut counts = [0.; 60];
     let mut ms = [0.; 60];
+    let mut disk_valid = [true; 60];
+    let mut page_valid = [[false; 60]; 2];
     let mut slot = 0;
     let mut dt = Vec::new();
     for line in trace.lines() {
@@ -35,6 +37,13 @@ fn main() {
                 observed[3].push(n(t[13]));
             }
             "디스크" => {
+                if t.get(1).is_none_or(|s| s.parse::<u32>().is_err())
+                    || t.contains(&"실패")
+                    || t.contains(&"누락")
+                    || t.contains(&"준비")
+                {
+                    disk_valid[slot] = false;
+                }
                 for i in 0..t.len() {
                     if t[i] == "ms" {
                         let count = n(t[i + 1].trim_start_matches('(').trim_end_matches("건)"));
@@ -44,8 +53,19 @@ fn main() {
                 }
             }
             "페이지" => {
-                observed[6].push(n(t[2]));
-                observed[7].push(n(t[4]));
+                if let Some(v) = t.get(2).and_then(|v| v.parse::<f64>().ok()) {
+                    page_valid[0][slot] = true;
+                    observed[6].push(v)
+                }
+                if let Some(v) = t
+                    .iter()
+                    .position(|v| *v == "출력")
+                    .and_then(|i| t.get(i + 1))
+                    .and_then(|v| v.parse::<f64>().ok())
+                {
+                    page_valid[1][slot] = true;
+                    observed[7].push(v)
+                }
             }
             "물리" if t.contains(&"수신") => {
                 observed[8].push(n(t[6]));
@@ -59,17 +79,31 @@ fn main() {
         if counts[i] > 0. {
             observed[4].push(ms[i] / counts[i]);
         }
-        observed[5].push(counts[i] / dt[i]);
+        if disk_valid[i] {
+            observed[5].push(counts[i] / dt[i]);
+        } else {
+            counts[i] = 0.;
+            ms[i] = 0.;
+        }
     }
     let (mut weight, mut total) = (0., 0.);
-    for line in csv.lines().skip(1) {
+    for (j, line) in csv.lines().skip(1).enumerate() {
         let row = line.split(',').skip(2).map(n).collect::<Vec<_>>();
         for (i, &x) in row.iter().enumerate() {
+            if j >= 60
+                || ((i == 4 || i == 5) && !disk_valid[j])
+                || ((6..=7).contains(&i) && !page_valid[i - 6][j])
+            {
+                continue;
+            }
             reference[i].push(match i {
                 2 | 3 => x / 1048576.,
                 4 => x * 1000.,
                 _ => x,
             });
+        }
+        if j >= 60 || !disk_valid[j] {
+            continue;
         }
         weight += row[5];
         total += row[5] * row[4] * 1000.;
@@ -98,7 +132,16 @@ fn main() {
             println!("{} | {a:.4} | {b:.4} | {:+.4}", labels[i], a - b);
             continue;
         }
-        if observed[i].len() != 60 || reference[i].len() != 60 {
+        if i == 5 {
+            println!("디스크 동시 유효 {}개", observed[i].len());
+        }
+        if matches!(i, 6 | 7) {
+            println!("{} 동시 유효 {}개", labels[i], observed[i].len());
+        }
+        if observed[i].is_empty()
+            || observed[i].len() != reference[i].len()
+            || (!(5..=7).contains(&i) && observed[i].len() != 60)
+        {
             println!("{} | 비교 보류 (장치 또는 유효 표본 수 확인)", labels[i]);
             continue;
         }

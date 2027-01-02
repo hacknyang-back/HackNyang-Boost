@@ -1,7 +1,12 @@
 use super::wmi::*;
 use std::fmt::Write;
 pub fn memory(db: &Db) -> Option<String> {
-    let m = db.one("Win32_PerfFormattedData_PerfOS_Memory")?;
+    let Some(m) = db.one("Win32_PerfFormattedData_PerfOS_Memory") else {
+        return Some(format!(
+            "{}추가 상주 정보·페이지 파일 미확인\n",
+            crate::collect::pool_summary()
+        ));
+    };
     let mut s = format!(
         "비페이징 풀 {}    상주 페이징 풀 {}    시스템 캐시 상주 {}\n커널 코드 상주 {}    드라이버 상주 {}\n공유·캐시가 겹칠 수 있어 Windows 전체 점유량으로 더하지 않습니다.\n가용 {}    커밋 {} / {}\n",
         m.mib("PoolNonpagedBytes"),
@@ -106,6 +111,9 @@ pub fn storage(com: &Com) -> Option<String> {
             else {
                 continue;
             };
+            if ch != 'C' {
+                continue;
+            }
             let root = [ch as u16, 58, 92, 0];
             let (mut avail, mut size) = (0, 0);
             if unsafe {
@@ -130,97 +138,40 @@ pub fn storage(com: &Com) -> Option<String> {
     }
     (!s.is_empty()).then_some(s)
 }
-pub fn startup(db: &Db) -> Option<String> {
+pub fn startup(
+    db: &Db,
+    seen: &std::collections::HashMap<String, crate::ledger::Group>,
+) -> Option<String> {
     let rows = db.rows("SELECT Name,Location FROM Win32_StartupCommand")?;
     let mut s = format!("등록 {}건 · 실제 실행 여부와 영향은 미확인\n", rows.len());
     for row in rows {
         let loc = row.text("Location");
+        let name = row.text("Name");
+        let key = name.to_ascii_lowercase();
+        let key = key.strip_suffix(".exe").unwrap_or(&key);
+        let display = |n: Option<f64>| n.map_or_else(|| "—".to_string(), |v| format!("{v:.1}"));
+        let usage = seen.get(key).map_or_else(
+            || "실행 후보 미확인".to_string(),
+            |g| {
+                format!(
+                    "같은 이름 {}개 · CPU {}% / 전용 상주 {} MiB",
+                    g.n,
+                    display(g.complete_cpu()),
+                    display(g.resident())
+                )
+            },
+        );
         let _ = writeln!(
             s,
-            "{}    {}",
+            "{}    {name} · {usage}",
             if loc.starts_with("HKLM") {
                 "컴퓨터"
             } else if loc.starts_with("HK") {
                 "사용자"
             } else {
                 "시작 폴더 등"
-            },
-            row.text("Name")
+            }
         );
     }
     Some(s)
-}
-pub fn processes(db: &Db) -> Option<(String, String)> {
-    let mut rows=db.rows("SELECT IDProcess,Name,PrivateBytes,WorkingSetPrivate,WorkingSet,PercentProcessorTime FROM Win32_PerfFormattedData_PerfProc_Process WHERE IDProcess > 0")?;
-    rows.sort_by_cached_key(|p| std::cmp::Reverse(p.num("PrivateBytes")));
-    let top = rows.first()?;
-    let name = top.text("Name");
-    let image = name.split('#').next()?;
-    let note = if image.eq_ignore_ascii_case("oracle") {
-        "Oracle 데이터베이스에서 쓰는 프로세스 이름입니다. 실행 파일의 출처는 별도 확인이 필요합니다.\n"
-    } else {
-        ""
-    };
-    let intro = format!(
-        "메모리 할당이 가장 큰 앱    {image}.exe    전용 커밋 {:.1} GiB\n{note}커밋은 Windows가 이 앱에 보장한 용량입니다. 전부 RAM에 올라와 있지는 않을 수 있어요.\n현재 이 앱만 쓰는 RAM은 {} MiB입니다. 큰 수치만으로 앱을 종료할 필요는 없어요.\n",
-        top.num("PrivateBytes")? as f64 / 1073741824.,
-        top.mib("WorkingSetPrivate")
-    );
-    let mut s = String::new();
-    for (label, group) in [
-        (
-            "브라우저",
-            &["chrome", "msedge", "firefox", "opera", "brave"][..],
-        ),
-        ("VM 호스트", &["vmware-vmx"][..]),
-    ] {
-        let apps: Vec<_> = rows
-            .iter()
-            .filter(|p| {
-                group.contains(
-                    &p.text("Name")
-                        .to_ascii_lowercase()
-                        .split('#')
-                        .next()
-                        .unwrap_or(""),
-                )
-            })
-            .collect();
-        if apps.is_empty() {
-            let _ = writeln!(s, "{label}    조회 대상 없음");
-            continue;
-        }
-        let sum = |k| {
-            apps.iter()
-                .map(|r| r.num(k))
-                .sum::<Option<u64>>()
-                .map(|n| format!("{:.1}", n as f64 / 1048576.))
-                .unwrap_or("미확인".into())
-        };
-        let _ = writeln!(
-            s,
-            "{label}  {}개    전용 상주 {}    전용 커밋 {}",
-            apps.len(),
-            sum("WorkingSetPrivate"),
-            sum("PrivateBytes")
-        );
-    }
-    s.push_str("전용 커밋 내림차순 · 공유 부분은 중복될 수 있습니다.\n");
-    let cpus = std::thread::available_parallelism().ok()?.get();
-    for p in rows {
-        let cpu = p
-            .num("PercentProcessorTime")
-            .map(|x| format!("{:.2}%", x as f64 / cpus as f64))
-            .unwrap_or_else(|| "미확인".into());
-        let _ = writeln!(
-            s,
-            "{}  [{}]    {} / {} / {}    CPU {cpu}",
-            p.text("Name"),
-            p.text("IDProcess"),
-            p.mib("WorkingSetPrivate"),
-            p.mib("PrivateBytes"),
-            p.mib("WorkingSet")
-        );
-    }
-    Some((intro, s))
 }

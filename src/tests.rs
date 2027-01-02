@@ -5,7 +5,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-fn fixture() -> Run {
+pub(crate) fn fixture() -> Run {
     let frames = (1..=60)
         .map(|slot| Frame {
             activity: Activity::default(),
@@ -57,6 +57,7 @@ fn fixture() -> Run {
                 },
             )])),
             apps: Ok(Apps {
+                book: Default::default(),
                 valid: 1,
                 denied: 1,
                 failed: 0,
@@ -300,4 +301,162 @@ fn comparison_stops_at_discontinuity() {
     r.marks = vec![1.0];
     r.frames[6].gap = Some("절전".into());
     assert!(analyze(&r).title.contains("조건"));
+}
+
+#[test]
+fn b03_fast_disk_pressure() {
+    let mut r = fixture();
+    r.marks.clear();
+    for f in &mut r.frames {
+        f.mem.as_mut().unwrap().avail = 1150. - f64::from(f.slot);
+        f.pages_out = Ok(150.);
+    }
+    assert!(analyze(&r).title.contains("물리 메모리"));
+}
+#[test]
+fn b02_commit_alone() {
+    let mut r = fixture();
+    r.marks.clear();
+    for f in &mut r.frames {
+        let m = f.mem.as_mut().unwrap();
+        m.avail = 8000.;
+        m.commit = 17500.;
+    }
+    assert!(analyze(&r).title.contains("할당"));
+}
+#[test]
+fn b07_unknown_not_idle() {
+    let mut r = fixture();
+    overload(&mut r);
+    for f in &mut r.frames {
+        if f.cpu.as_ref().unwrap().cores[0] > 90. {
+            f.apps = Err(error(5));
+        }
+    }
+    assert!(!analyze(&r).observations.join("").contains("후보"));
+}
+#[test]
+fn b18_no_raw_trace() {
+    let report = Report::new(fixture());
+    assert!(!report.shared.contains("초 | 전체 CPU"));
+}
+
+#[test]
+fn b01_b24_stable_usage() {
+    for percent in [74., 90.] {
+        let mut r = fixture();
+        r.marks.clear();
+        for f in &mut r.frames {
+            f.mem.as_mut().unwrap().avail = 16000. * (1. - percent / 100.);
+        }
+        let v = analyze(&r);
+        assert!(v.next.contains("표시"));
+        assert!(!v.next.contains("종료"));
+    }
+}
+#[test]
+fn b02_input_only_and_threshold() {
+    let mut r = fixture();
+    r.marks.clear();
+    for f in &mut r.frames {
+        let m = f.mem.as_mut().unwrap();
+        m.avail = 1280.;
+        m.commit = 17099.;
+        f.pages_in = Ok(500.);
+    }
+    let v = analyze(&r);
+    assert!(v.title.contains("입력"));
+    assert!(v.evidence.contains("파일 부족은 미확인"));
+}
+#[test]
+fn b06_b07_core_only_and_gap() {
+    let mut r = fixture();
+    r.marks.clear();
+    for f in &mut r.frames[..5] {
+        f.cpu.as_mut().unwrap().cores[1] = 96.;
+    }
+    assert!(analyze(&r).title.contains("한 논리 CPU"));
+    r.frames[2].gap = Some("절전".into());
+    assert!(!analyze(&r).evidence.contains("같은 논리 CPU"));
+}
+#[test]
+fn b08_b09_vm_mix() {
+    for n in [0, 1, 5, 6] {
+        let mut r = fixture();
+        overload(&mut r);
+        for f in &mut r.frames {
+            let count = if f.cpu.as_ref().unwrap().cores[0] > 90. {
+                n
+            } else {
+                1
+            };
+            for id in 0..count {
+                f.apps.as_mut().unwrap().book.add(
+                    (id, 1),
+                    "vmware-vmx.exe",
+                    1,
+                    [Some(0.), Some(65536.), None, None, None],
+                );
+            }
+        }
+        let v = analyze(&r);
+        assert_eq!(v.title.contains("조건"), n != 1);
+        assert!(!v.title.contains("메모리"));
+    }
+}
+#[test]
+fn b18_book_private() {
+    let mut r = fixture();
+    for f in &mut r.frames {
+        f.apps
+            .as_mut()
+            .unwrap()
+            .book
+            .add((12345, 9), "로컬표식", 2, [Some(22.); 5]);
+    }
+    let report = Report::new(r);
+    assert!(!report.shared.contains("로컬표식"));
+    assert!(!report.details.contains("로컬표식"));
+    assert!(!report.shared.contains("12345"));
+}
+#[test]
+fn b22_default() {
+    #[cfg(not(any(feature = "isolated", feature = "authorized-t01")))]
+    assert!(!std::hint::black_box(hacknyang_boost::session::ENABLED));
+}
+
+#[test]
+fn c04_stutter_and_admission() {
+    use crate::collect::{
+        pulse,
+        watch::{Load, load},
+    };
+    let mut run = fixture();
+    let f = &mut run.frames[2];
+    f.mem.as_mut().unwrap().avail = 8000.;
+    f.activity.queue = Some(0);
+    assert_eq!(load(f), Load::Clear);
+    f.cpu.as_mut().unwrap().cores[0] = 97.;
+    assert_eq!(load(f), Load::Unknown);
+    f.disks
+        .as_mut()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .read
+        .as_mut()
+        .unwrap()
+        .millis = 120.;
+    let book = &mut f.apps.as_mut().unwrap().book;
+    for k in [0, 1, 3, 3, 5] {
+        book.add((k as u32, 1), "private", k, [Some(2.); 5]);
+    }
+    let msg = pulse::describe(std::iter::once(&*f));
+    for word in ["논리 CPU", "24.0ms", "브라우저와 VM", "컴파일", "Windows"] {
+        assert!(msg.contains(word), "{msg}");
+    }
+    f.cost = 52.;
+    assert!(pulse::describe(std::iter::once(&*f)).contains("자체 수집"));
+    f.gap = Some("gap".into());
+    assert!(!pulse::describe(std::iter::once(&*f)).contains("24.0ms"));
 }

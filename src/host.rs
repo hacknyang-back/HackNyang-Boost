@@ -1,4 +1,71 @@
 mod inventory;
+
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+static SERIAL: Mutex<()> = Mutex::new(());
+thread_local! {
+ static REQUEST:std::cell::RefCell<Option<(Arc<AtomicBool>,std::time::Instant)>>=const {std::cell::RefCell::new(None)};
+}
+fn cancelled() -> bool {
+    REQUEST.with(|r| {
+        r.borrow().as_ref().is_some_and(|(c, until)| {
+            c.load(Ordering::Acquire) || std::time::Instant::now() >= *until
+        })
+    })
+}
+pub struct Request {
+    pub rx: std::sync::mpsc::Receiver<Info>,
+    pub preview: std::sync::mpsc::Receiver<String>,
+    cancel: Arc<AtomicBool>,
+    until: std::time::Instant,
+}
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+impl Request {
+    pub fn expired(&self) -> bool {
+        std::time::Instant::now() >= self.until
+    }
+    pub fn start() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (early, preview) = std::sync::mpsc::sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        let _ = std::thread::Builder::new()
+            .name("상세 조회".into())
+            .spawn(move || {
+                REQUEST.with(|v| v.replace(Some((flag, until))));
+                let _guard = loop {
+                    if cancelled() {
+                        return;
+                    }
+                    if let Ok(g) = SERIAL.try_lock() {
+                        break g;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(80))
+                };
+                if cancelled() {
+                    return;
+                }
+                let result = inventory(true, Some(early));
+                if !cancelled() {
+                    let _ = tx.send(result);
+                }
+            });
+        Self {
+            rx,
+            preview,
+            cancel,
+            until,
+        }
+    }
+}
+
 mod vm;
 mod wmi;
 use std::{
@@ -27,8 +94,84 @@ pub fn known(id: &windows_sys::core::GUID) -> Option<PathBuf> {
         Some(path.into())
     }
 }
+// The job has one local non-inheritable handle. A closed UI cannot leave an attached query running.
+fn query_job() -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::*;
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw.is_null() {
+        return None;
+    }
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+    };
+    (ok != 0).then_some(job)
+}
+fn attach(job: &std::os::windows::io::OwnedHandle, child: &mut std::process::Child) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    if unsafe {
+        windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+            job.as_raw_handle(),
+            child.as_raw_handle(),
+        )
+    } != 0
+    {
+        return true;
+    }
+    if let Ok(Some(_)) = child.try_wait() {
+        return true;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+#[cfg(test)]
+#[test]
+fn b19_owned_child() {
+    if std::env::var_os("BOOST_SYNTHETIC_WAIT").is_some() {
+        println!("ready-for-job-close");
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(12));
+        println!("finished-normally");
+        return;
+    }
+    let job = query_job().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "host::b19_owned_child", "--nocapture"])
+        .env("BOOST_SYNTHETIC_WAIT", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(attach(&job, &mut child));
+    use std::io::BufRead;
+    let mut pipe = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut log = String::new();
+    while !log.contains("ready-for-job-close") {
+        assert_ne!(pipe.read_line(&mut log).unwrap(), 0);
+    }
+    assert!(child.try_wait().unwrap().is_none());
+    // Windows can return exit status zero for job closure. Verify the process handle and markers.
+    let start = std::time::Instant::now();
+    drop(job);
+    child.wait().unwrap();
+    assert!(start.elapsed().as_secs() < 5);
+    pipe.read_to_string(&mut log).unwrap();
+    assert!(!log.contains("finished-normally"));
+}
 fn run(cmd: &mut Command) -> Option<String> {
     use std::time::{Duration, Instant};
+    if cancelled() {
+        return None;
+    }
+    let job = query_job()?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -37,6 +180,9 @@ fn run(cmd: &mut Command) -> Option<String> {
         .creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS)
         .spawn()
         .ok()?;
+    if !attach(&job, &mut child) {
+        return None;
+    }
     let mut pipe = child.stdout.take()?.take(1048577);
     let reader = std::thread::Builder::new()
         .spawn(move || {
@@ -60,7 +206,7 @@ fn run(cmd: &mut Command) -> Option<String> {
             }
             return String::from_utf8(reader.join().ok()??).ok();
         }
-        if start.elapsed() > Duration::from_secs(8) {
+        if cancelled() || start.elapsed() > Duration::from_secs(8) {
             let _ = child.kill();
             let _ = child.wait();
             return None;
@@ -182,9 +328,20 @@ pub fn bounded_environment(stop: &std::sync::mpsc::Receiver<()>) -> Environment 
         }
     }
     let guard = Guard;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let _ = std::thread::Builder::new().spawn(move || {
         let _guard = guard;
+        let Ok(_permit) = SERIAL.try_lock() else {
+            return;
+        };
+        REQUEST.with(|v| {
+            v.replace(Some((
+                flag,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )))
+        });
         let _ = tx.send(environment());
     });
     for _ in 0..50 {
@@ -194,6 +351,7 @@ pub fn bounded_environment(stop: &std::sync::mpsc::Receiver<()>) -> Environment 
             _ => break,
         }
     }
+    cancel.store(true, Ordering::Release);
     Environment::default()
 }
 // 요약은 화면에 필요한 수치만 다룬다. 앱 목록은 원래 상세 글에서만 제공한다.
@@ -251,32 +409,40 @@ pub struct Info {
     pub text: String,
     pub guide: String,
 }
-pub fn read() -> Info {
-    inventory(true)
-}
-fn inventory(with_vm: bool) -> Info {
+fn inventory(with_vm: bool, preview: Option<std::sync::mpsc::SyncSender<String>>) -> Info {
     // VMware 공식 도구가 끝난 후 WMI를 초기화해 두 작업의 메모리 정점이 겹치지 않게 한다.
     let started = crate::collect::utc();
+    let mut seen = std::collections::HashMap::new();
+    let (intro, apps) = crate::collect::host_processes(&mut seen).unzip();
+    let mut text = format!("조회 시작  {started}    ·    별도 시점의 호스트 상태\n");
+    if let Some(first) = intro {
+        text.push_str(&first);
+    }
+    let basic = format!(
+        "{text}\n■ Windows 메모리  ·  MiB\n{}\n■ 프로세스별 전용 상주 / 전용 커밋 / 전체 상주  ·  MiB\n{}",
+        crate::collect::pool_summary(),
+        apps.as_deref().unwrap_or("미확인")
+    );
+    if let Some(tx) = preview {
+        let _ = tx.try_send(format!(
+            "기본 조회 · 추가 장치와 VM 정보를 확인 중입니다.\n{basic}"
+        ));
+    }
     let hardware = vm::read(with_vm, None);
     let Some(com) = wmi::Com::init() else {
         return Info {
             overview: None,
-            text: "로컬 조회 초기화 실패".into(),
+            text: format!("로컬 조회 초기화 실패\n{basic}\n{hardware}"),
             guide: String::new(),
         };
     };
     let Ok(db) = com.connect(r"ROOT\CIMV2") else {
         return Info {
             overview: None,
-            text: "Windows 관리 정보 조회 실패".into(),
+            text: format!("Windows 관리 정보 조회 실패\n{basic}\n{hardware}"),
             guide: String::new(),
         };
     };
-    let mut text = format!("조회 시작  {}    ·    별도 시점의 호스트 상태\n", started);
-    let (intro, apps) = inventory::processes(&db).unzip();
-    if let Some(first) = intro {
-        text.push_str(&first)
-    }
     let sec = inventory::security(&com, &db);
     let overview = Some(overview(&hardware, &sec, &db));
     let guide = format!(
@@ -298,7 +464,7 @@ fn inventory(with_vm: bool) -> Info {
         ),
         ("전원 계획과 실행 제한", Some(power())),
         ("VMware Workstation", Some(hardware)),
-        ("시작 앱 등록", inventory::startup(&db)),
+        ("시작 앱 등록", inventory::startup(&db, &seen)),
         ("프로세스별 전용 상주 / 전용 커밋 / 전체 상주  ·  MiB", apps),
     ] {
         text.push_str(&format!(
@@ -372,7 +538,7 @@ fn scheduling(pair: &str) -> Option<String> {
 #[cfg(test)]
 #[test]
 fn inventory_without_vmware() {
-    let info = inventory(false);
+    let info = inventory(false, None);
     assert!(info.text.contains("설치 정보 없음 · 일반 PC 진단 유지"));
     assert!(info.text.contains("Windows 메모리"));
     assert!(info.text.contains("프로세스별 전용 상주"));
@@ -380,7 +546,7 @@ fn inventory_without_vmware() {
 }
 #[test]
 fn local_inventory() {
-    let text = read().text;
+    let text = inventory(true, None).text;
     for l in text
         .lines()
         .skip_while(|l| !l.starts_with("■ Windows"))

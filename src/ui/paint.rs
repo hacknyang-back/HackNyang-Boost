@@ -257,6 +257,25 @@ impl Canvas {
         self.fill([45, 126, 662, 1], LINE);
         self.fill([45, 429, 662, 1], LINE);
         let note = match state.page {
+            Page::Settings => "Windows 설정은 직접 확인합니다. 창 전용 옵션은 닫을 때 해제됩니다.",
+            Page::Capacity => {
+                "관측값은 호스트 기준입니다. 실제 VM을 추가하거나 설정을 바꾸지 않습니다."
+            }
+            Page::Build => {
+                "신뢰하는 프로젝트만 선택하세요. 승인 후 실행되는 코드는 격리되지 않습니다."
+            }
+            Page::Effect => {
+                "실제 동작은 직접 결정하세요. 이 창의 기록은 공유 요약에 포함되지 않습니다."
+            }
+            Page::Work if state.tools.session.watch.is_some() => {
+                "사용자가 시작한 관찰입니다. 처음으로 돌아가도 계속합니다."
+            }
+            Page::Work => "1분 측정을 시작하면 관찰은 끝나고 폴더 분석은 잠시 멈춥니다.",
+            Page::Space => "선택한 C 폴더만 확인합니다. 분석을 시작해도 파일은 지워지지 않습니다.",
+            Page::Groups => {
+                "관찰한 그룹과 직접 고른 그룹을 구분합니다. 실행 중인 앱은 그대로 둡니다."
+            }
+            Page::Task => "자동 실행은 없습니다. 관측이 끊기면 대기 안내를 취소합니다.",
             Page::Compare => "회차별 차이만 보여 줍니다. 동일 작업과 부작용을 별도로 확인하세요.",
             Page::Power | Page::Consent if hacknyang_boost::session::ISOLATED => {
                 "격리된 시험 파일만 사용합니다."
@@ -281,10 +300,32 @@ pub(super) fn window(w: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(w, &mut ps);
-        let mut r = RECT::default();
-        GetClientRect(w, &mut r);
+        let r = ps.rcPaint;
+        let (width, height) = (r.right - r.left, r.bottom - r.top);
+        if width <= 0 || height <= 0 {
+            EndPaint(w, &ps);
+            return;
+        }
         let temp = CreateCompatibleDC(dc);
-        let bitmap = CreateCompatibleBitmap(dc, r.right, r.bottom);
+        let bitmap = CreateCompatibleBitmap(dc, width, height);
+        if temp.is_null()
+            || bitmap.is_null()
+            || SetViewportOrgEx(temp, -r.left, -r.top, null_mut()) == 0
+        {
+            STATE.with(|s| {
+                if let Ok(a) = s.try_borrow() {
+                    Canvas { dc, s: scale(w) }.body(&a);
+                }
+            });
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            if !temp.is_null() {
+                DeleteDC(temp);
+            }
+            EndPaint(w, &ps);
+            return;
+        }
         let old = SelectObject(temp, bitmap);
         STATE.with(|s| {
             if let Ok(a) = s.try_borrow() {
@@ -292,8 +333,20 @@ pub(super) fn window(w: HWND) {
                     dc: temp,
                     s: scale(w),
                 };
-                c.body(&a);
-                BitBlt(dc, 0, 0, r.right, r.bottom, temp, 0, 0, SRCCOPY);
+                if a.page == Page::Active
+                    && r.left >= c.px(59)
+                    && r.top >= c.px(164)
+                    && r.right <= c.px(437)
+                    && r.bottom <= c.px(311)
+                {
+                    c.fill([58, 163, 380, 150], BG);
+                    layout::countdown(&c, &a);
+                } else {
+                    c.body(&a);
+                }
+                BitBlt(
+                    dc, r.left, r.top, width, height, temp, r.left, r.top, SRCCOPY,
+                );
             }
         });
         SelectObject(temp, old);

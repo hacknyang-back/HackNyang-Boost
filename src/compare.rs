@@ -4,6 +4,9 @@ use std::{collections::VecDeque, fmt::Write};
 #[derive(Default)]
 pub struct History(VecDeque<Sample>);
 struct Sample {
+    elapsed: f64,
+    vm_range: Option<(usize, usize)>,
+    mains: Option<bool>,
     utc: String,
     valid: usize,
     marks: usize,
@@ -49,14 +52,27 @@ impl History {
         if self.0.len() == 3 {
             self.0.pop_front();
         }
+        let sizes = frames
+            .iter()
+            .map(|f| f.apps.as_ref().ok().map(|a| a.book.vm.len()))
+            .collect::<Option<Vec<_>>>();
+        let vm_range = sizes.and_then(|v| Some((*v.iter().min()?, *v.iter().max()?)));
+        let mut power = windows_sys::Win32::System::Power::SYSTEM_POWER_STATUS::default();
+        let mains =
+            (unsafe { windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut power) } != 0
+                && power.ACLineStatus <= 1)
+                .then_some(power.ACLineStatus == 1);
         self.0.push_back(Sample {
+            elapsed: run.elapsed,
+            vm_range,
+            mains,
             utc: run.utc.clone(),
             valid: frames.len(),
             marks: run.marks.len(),
             cpu,
             min_free,
             out,
-            delay: (complete && n > 0.).then(|| ms / n),
+            delay: (complete && n > 0.).then_some(ms / n),
             browser: group(0),
             vm: group(1),
         });
@@ -74,8 +90,30 @@ impl History {
                 r.valid,
                 r.marks
             );
+            let _ = writeln!(
+                s,
+                "  경과 {:.2}초  ·  VM 호스트 프로세스 {}  ·  종료 시 전원 {}",
+                r.elapsed,
+                r.vm_range
+                    .map_or("미확인".into(), |(a, b)| format!("{a}~{b}개")),
+                match r.mains {
+                    Some(true) => "AC",
+                    Some(false) => "배터리",
+                    None => "미확인",
+                }
+            );
         }
         let complete = self.0.len() == 3 && self.0.iter().all(|r| r.valid == SECONDS as usize);
+        if complete
+            && self.0.iter().any(|r| {
+                r.vm_range != self.0[0].vm_range
+                    || r.mains != self.0[0].mains
+                    || r.vm_range.is_none_or(|(a, b)| a != b)
+                    || r.mains.is_none()
+            })
+        {
+            s.push_str("환경 변경 또는 미확인 · 수치 차이만 제공합니다.\n");
+        }
         s.push_str("\n지표   ·   시간순   ·   괄호는 두 번째와 양쪽 평균의 차이\n");
         let mut row = |name: &str, read: fn(&Sample) -> Option<f64>| {
             let vals = self.0.iter().map(read).collect::<Vec<_>>();

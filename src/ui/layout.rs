@@ -17,8 +17,9 @@ pub(super) fn place_controls(w: HWND, page: Page) {
     match page {
         Page::Home => {
             place(w, START, 212, 309, 328, 60);
-            place(w, HOST, 139, 437, 216, 43);
-            place(w, POWER, 370, 437, 243, 43);
+            place(w, WORK, 45, 437, 199, 43);
+            place(w, HOST, 257, 437, 194, 43);
+            place(w, POWER, 464, 437, 243, 43);
         }
         Page::Active => {
             place(w, MARK, 72, 375, 360, 62);
@@ -44,7 +45,8 @@ pub(super) fn screen(c: &Canvas, s: &State) {
             let (h, b) = home(s);
             center(116, 36, 16, ACCENT, "내 컴퓨터의 현재 상태");
             center(154, 70, 42, INK, h);
-            center(229, 35, 17, SOFT, b);
+            center(222, 35, 17, SOFT, b);
+            center(261, 30, 16, ACCENT, &s.quick_line);
             center(
                 383,
                 28,
@@ -56,15 +58,7 @@ pub(super) fn screen(c: &Canvas, s: &State) {
         Page::Active => {
             c.fill([449, 111, 1, 221], LINE);
             c.label([69, 135, 360, 29], 16, true, ACCENT, DT_CENTER, "남은 시간");
-            c.label(
-                [66, 169, 365, 108],
-                85,
-                true,
-                INK,
-                DT_CENTER,
-                &format!("{}초", s.remaining),
-            );
-            progress(c, s, [85, 298, 330, 5]);
+            countdown(c, s);
             c.txt(
                 [481, 114, 208, 36],
                 19,
@@ -160,6 +154,13 @@ fn foot(s: &State) -> &str {
         return &s.notice;
     }
     match s.page {
+        Page::Home if s.tools.session.watch.is_some() => {
+            "작업 관찰 중 · ‘작업 · 저장소’에서 중지할 수 있어요. 1분 측정 시 자동 종료됩니다."
+        }
+        Page::Home if s.tools.scan.is_some() => {
+            "저장 공간 분석 중 · 1분 측정 시 분석부터 잠시 멈춥니다."
+        }
+        Page::Active if s.tools.scan.is_some() => "저장 공간 분석에 일시정지를 요청했어요.",
         Page::Home => "설정을 바꾸지 않아요. 측정 자료는 이 PC에만 남습니다.",
         Page::Active => "중단하면 이번 기록은 저장되지 않아요.",
         Page::Result => "이름과 경로를 뺀 파일 하나를 실행 파일 옆에 저장합니다.",
@@ -197,6 +198,17 @@ fn results(r: &Report) -> String {
         r.run.marks.len(),
         r.valid
     )
+}
+pub(super) fn countdown(c: &Canvas, s: &State) {
+    c.label(
+        [66, 169, 365, 108],
+        85,
+        true,
+        INK,
+        DT_CENTER,
+        &format!("{}초", s.remaining),
+    );
+    progress(c, s, [85, 298, 330, 5]);
 }
 fn progress(c: &Canvas, s: &State, [x, y, w, h]: [i32; 4]) {
     let elapsed = (SECONDS - s.remaining) as i32;

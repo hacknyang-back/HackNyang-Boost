@@ -22,13 +22,19 @@ fn allowed(p: &Path) -> bool {
     let std::path::Prefix::Disk(letter) = prefix.kind() else {
         return false;
     };
+    if !letter.eq_ignore_ascii_case(&b'C') {
+        return false;
+    }
     let drive = [letter as u16, 58, 92, 0];
     p.is_absolute()
         && !p.components().any(|c| matches!(c, Component::ParentDir))
         && !p.to_string_lossy()[2..].contains(':')
         && unsafe { GetDriveTypeW(drive.as_ptr()) } == 3
         && p.ancestors()
-            .all(|a| fs::symlink_metadata(a).is_ok_and(|m| m.file_attributes() & 0x400 == 0))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .all(|a| fs::symlink_metadata(a).is_ok_and(|m| m.file_attributes() & 0x441400 == 0))
 }
 fn reg(name: &[u16]) -> Option<String> {
     for view in [RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY] {
@@ -152,6 +158,35 @@ fn mode(p: &Path, procs: &[(u32, u64)]) -> Option<(&'static str, u32, u64)> {
     }
     None
 }
+#[cfg(test)]
+#[test]
+fn b08_log_identity() {
+    let base = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join(format!(
+            "vm-test-{}",
+            hacknyang_boost::session::stamp().unwrap()
+        ));
+    fs::create_dir(&base).unwrap();
+    let p = base.join("same.vmx");
+    let stamp = "2026-12-31T00:00:00.000Z";
+    let time = log_time(stamp).unwrap();
+    for label in ["ULM", "CPL0", "invalid"] {
+        fs::write(
+            base.join("vmware.log"),
+            format!("{stamp} Log for VMware pid=321\nMonitor Mode: {label}"),
+        )
+        .unwrap();
+        assert!(mode(&p, &[]).is_none());
+        assert!(mode(&p, &[(321, time + 121 * 10_000_000)]).is_none());
+        assert!(mode(&p, &[(1, time)]).is_none());
+        assert_eq!(
+            mode(&p, &[(321, time)]).map(|r| r.0),
+            (label != "invalid").then_some(label)
+        );
+    }
+}
 fn volume(p: &Path) -> String {
     p.to_string_lossy().chars().take(2).collect()
 }
@@ -260,7 +295,7 @@ fn version_only() {
     }
 }
 pub fn read(present: bool, mut summary: Option<&mut super::Environment>) -> String {
-    if !present {
+    if !present || std::env::var_os("BOOST_TEST_NO_VM").is_some() {
         return "설치 정보 없음 · 일반 PC 진단 유지\n".into();
     }
     let Some(root) = value("InstallPath") else {
@@ -306,6 +341,9 @@ pub fn read(present: bool, mut summary: Option<&mut super::Environment>) -> Stri
     if let Some(e) = summary {
         e.running = count;
         for f in files.iter().take(64) {
+            if super::cancelled() {
+                break;
+            }
             let p = Path::new(f);
             if allowed(p) && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("vmx")) {
                 match mode(p, procs.as_deref().unwrap_or_default()) {
@@ -318,7 +356,24 @@ pub fn read(present: bool, mut summary: Option<&mut super::Environment>) -> Stri
         return s;
     }
     let _ = writeln!(s, "공식 실행 목록  {}대", files.len());
+    let mut sums = (0u64, 0u64, 0usize);
     for (i, file) in files.iter().take(64).enumerate() {
+        if super::cancelled() {
+            break;
+        }
+        let path = Path::new(file);
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("vmx"))
+            && let Some(data) = fields(path)
+        {
+            let num = |key: &str| data.get(key)?.parse::<u32>().ok().filter(|x| *x != 0);
+            if let (Some(c), Some(m)) = (num("numvcpus"), num("memsize")) {
+                sums.0 += c as u64;
+                sums.1 += m as u64;
+                sums.2 += 1;
+            }
+        }
         let _ = write!(s, "VM {}    ", i + 1);
         if details(
             &mut s,
@@ -331,6 +386,14 @@ pub fn read(present: bool, mut summary: Option<&mut super::Environment>) -> Stri
             s.push_str("세부 정보 일부 미확인 · 구성 또는 현재 로그 연결 불가\n");
         }
     }
+    if sums.2 > 0 {
+        let _ = writeln!(
+            s,
+            "설정 확인 {}대 합계  {} vCPU · {} MiB (호스트 실사용량과 다릅니다.)",
+            sums.2, sums.0, sums.1
+        );
+    }
+    s.push_str("게스트 CPU 대기와 내부 여유 공간, 가상 논리 용량은 미확인입니다.\n");
     if files.len() > 64 {
         s.push_str("세부 표시는 앞 64대까지입니다.\n");
     }

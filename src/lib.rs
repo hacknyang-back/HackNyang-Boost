@@ -2,6 +2,7 @@
 #[cfg(feature = "authorized-t01")]
 pub mod elevated;
 pub mod session;
+pub mod space_history;
 mod vault;
 #[cfg(all(feature = "authorized-t01", feature = "isolated"))]
 compile_error!("격리 시험과 운영용 경로는 동시에 포함할 수 없습니다.");
