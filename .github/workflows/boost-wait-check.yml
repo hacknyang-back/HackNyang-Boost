@@ -1,7 +1,7 @@
 name: Windows wait checks
 on:
   push:
-    branches: [fix/boost-dev4-wait-outcomes]
+    branches: [fix/boost-dev4-wait-outcomes, feature/boost-admission-trials]
 permissions:
   contents: read
 jobs:
@@ -21,10 +21,11 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           $src = New-Item -ItemType Directory -Path 'C:\boost-check' -ErrorAction Stop
-          $archive = Join-Path $env:RUNNER_TEMP 'boost-check.tar'
+          $archive = Join-Path $env:RUNNER_TEMP 'boost-check.zip'
           git archive -o $archive HEAD
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          tar -xf $archive -C $src.FullName
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive,$src.FullName,[Text.Encoding]::UTF8)
+      - run: node scripts/admission.test.js
       - run: cargo test --locked
       - run: cargo test --locked --features isolated
       - run: cargo test --locked --features authorized-t01
