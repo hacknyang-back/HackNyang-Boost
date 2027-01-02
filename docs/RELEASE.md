@@ -1,3 +1,15 @@
+# 부스트냥 v0.2.0-preview.1
+
+Windows 11 x64용 휴대용 공개 시험판입니다. ZIP과 SHA256SUMS.txt를 받아 SHA-256을 대조한 뒤 기존 설치 폴더와 다른 빈 폴더에 풀어 주세요. 일반 권한으로 HackNyangBoost.exe를 실행해 ‘1분 측정 시작’을 누르세요. 독립 EXE도 제공합니다. 디지털 서명은 없습니다.
+
+이전 공개판에서 Windows 점검, VMware 호스트 여유 추정, 작업 중 관찰, 선택 폴더의 저장 공간 분석, 독립 Rust 빌드의 개별 승인을 추가했습니다. 강제 RAM 정리, 사용자 자료 삭제, 기존 앱·VM 및 전역 설정 변경은 잠겨 있습니다.
+
+dev.5의 동일 작업 12쌍에서 즉시 실행과 조건부 실행의 대기 포함 중앙값은 5.835초와 13.957초, 짧은 요청 p95는 0.849ms와 0.871ms였습니다. 모든 쌍의 결과물이 일치했습니다. 자체 색인 분할 실험의 짧은 조회 p95는 6.779ms에서 0.078ms로 줄었으며 적용 범위는 직접 제어하는 큐에 한정됩니다.
+
+dev.5 유휴·정밀 측정 전용 상주 RAM은 평균 3.77·10.37 MiB였습니다. 60분 관찰 공백 0개, 카운터 불완전 3개였습니다. 실제 다중 VM, 고부하 채점, 사람의 입력·체감, 개발 도구 없는 PC와 실물 접근성은 미검증입니다.
+
+[사용법](https://github.com/hacknyang-back/HackNyang-Boost/blob/v0.2.0-preview.1/docs/집에서_측정하기.txt) · [변경 이력](https://github.com/hacknyang-back/HackNyang-Boost/blob/v0.2.0-preview.1/CHANGELOG.md) · [시험 결과](https://github.com/hacknyang-back/HackNyang-Boost/blob/v0.2.0-preview.1/DEV_LOG.md)
+
 ## v0.2.0-dev.5 · 개발 전용
 
 [실제 시작 조건 비교](ADMISSION.md)와 회귀 결과만으로 정식 발행 기준을 충족하지 못했습니다. 실제 다중 VM과 사용자 체감, 개발 도구 없는 별도 기기·접근성·배포 무결성 등 미검증 항목이 남아 있습니다. 개발 브랜치에 보존하며 정식 태그, 공개 실행 파일과 업데이트는 제공하지 않습니다.

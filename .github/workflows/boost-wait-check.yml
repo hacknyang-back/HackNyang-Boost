@@ -1,7 +1,7 @@
 name: Windows wait checks
 on:
   push:
-    branches: [fix/boost-dev4-wait-outcomes, feature/boost-admission-trials]
+    branches: [fix/boost-dev4-wait-outcomes, feature/boost-admission-trials, release/v0.2.0-preview.1]
 permissions:
   contents: read
 jobs:
