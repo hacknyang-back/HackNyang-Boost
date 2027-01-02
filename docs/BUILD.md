@@ -11,14 +11,14 @@ cargo build --release --locked
 
 기본 결과는 `target\release\HackNyangBoost.exe`입니다. 저장소 설정은 MSVC 런타임을 정적으로 연결합니다. 로컬에 의존성이 준비되면 각 Cargo 명령에서 지원하는 경우 `--offline`을 추가할 수 있습니다.
 
-기본판은 설정 쓰기가 잠겨 있습니다. 격리 시험은 별도 폴더를 쓰세요. 아래 구성은 시험 파일을 만들고 실제 전원 설정에는 쓰지 않습니다.
+기본판은 Windows 시스템 설정 쓰기와 사용자 자료 삭제가 잠겨 있습니다. 이 창의 속성과 자체 검사 스레드 선택은 해당 수명에 한정합니다. 명시적으로 승인한 새 빌드는 코드 실행과 파일 쓰기를 수반합니다. 격리 시험은 별도 폴더를 쓰세요. 아래 구성은 시험 파일을 만들고 실제 전원 설정에는 쓰지 않습니다.
 
 ```powershell
 cargo test --locked --features isolated
 cargo build --locked --release --features isolated --target-dir target\practice
 ```
 
-## 실제 창 검증 · v0.2.0-dev.3
+## 실제 창 검증 · v0.2.0-dev.4
 
 C 드라이브에 있는 격리 작업본에서 Windows PowerShell 5.1을 일반 권한으로 엽니다. 각 명령의 종료 코드를 확인하고 실패하면 해당 결과는 제외합니다. `Desk`가 시험마다 별도 데스크톱을 만들어 그 안에서 생성한 창에만 메시지를 보냅니다. 사용자 데스크톱으로 전환하지 않습니다. 결과 경로는 실행마다 새로 지정하세요. 저장 시험은 해당 빌드 옆에도 요약 한 건을 남깁니다. 시험 로그와 화면은 로컬에서만 확인하세요.
 
@@ -91,3 +91,33 @@ if ($LASTEXITCODE) { throw 'incomplete' }
 - `build`는 그룹 집계와 진단 소스로 구성한 작은 작업공간의 Cargo jobs 2 대 1입니다. 매번 빈 target에 빌드하며 성공과 실행 검증을 모두 요구합니다.
 - `workers`는 1 대 2개, `start`는 동시 대 요청 순번 × 15ms부터 허용, `io`는 4 대 64 KiB, `slice`는 3 MiB 전체 대 첫 64 KiB 뒤 짧은 조회입니다. 나머지는 2개 작업자, 동시 시작, 64 KiB, 전체 처리 후 조회입니다. 각 요청마다 12회씩 여섯 요청을 처리합니다. 미리 생성한 파일과 캐시가 있는 조건입니다.
 - 각 비교는 준비 3회와 본시험 5묶음으로 진행합니다. A/B/A′와 B/A/B′를 번갈아 사용합니다. `node scripts/research.js evidence/run-scan-pair`로 저장소 결과도 분석할 수 있습니다. 출력은 중앙값 또는 전체 이벤트 p95, 표본 수, 회차별 최소·최대, B가 낮은 묶음 수 순입니다. CPU와 시간은 ms, 메모리는 MiB, 논리 I/O는 바이트입니다. 총 시간·자원·응답을 함께 확인하고 원자료를 공유하지 마세요.
+
+## dev.4 검증 추가
+
+기존 Desk와 CheckWindow를 이 작업본에서 다시 컴파일하세요. 모든 시험은 신뢰하는 전체 이력이 있는 C 작업본과 전용 시험 디렉터리에서 하나씩 실행합니다. 비입력 데스크톱은 화면과 조작 대상을 분리합니다. OS 전역 설정, 계정, 파일과 네트워크는 공유하므로 시스템 변경용 격리 환경으로 사용하지 마세요.
+
+- `exercise`는 Windows 열 장, 원래 기록 보호와 값 대조, 자체 창 두 옵션 적용·재조회·원복, VM 가정, 잘못된 경로·거부·변경·취소 뒤 전용 작은 Rust 프로젝트를 새로 만들고 승인해 결과를 실행합니다. `admission`은 소스를 한 번 더 바꾸고 조건부 실행 시 44, 안전 취소 시 이전 결과 43을 확인합니다. 실제 시작 여부는 run.txt에서 확인합니다.
+- `scan3`에는 dev.3 보존본 `target\dev3\HackNyangBoost.exe`와 일치하는 SHA-256이 필요합니다. `eco`는 같은 신판에서 일반 검사와 작업자 전용 EcoQoS를 비교합니다. 실행 파일에서 정책 재조회가 불가능하면 요청 효과를 확정하지 마세요. 집계기는 `node scripts/research.js evidence/run-scan3 evidence/run-eco`입니다.
+- `wake`는 완료 알림이 없던 6b925ca 실행 파일을 `target\dev4a\HackNyangBoost.exe`에 보존한 경우만 사용합니다. 체크섬은 CheckWindow에서 확인합니다. run.txt의 worker 행과 scan.csv의 같은 회차·순서 행을 대응합니다. 결과 표시가 빨라져도 작업자 처리 자체나 메시지 p95 개선을 전제하지 마세요.
+- 프로필 및 사고 복구 시험은 기존 별도 절차를 유지합니다. 실제 사용자 폴더에서는 정리 시험을 하지 마세요.
+
+### M6 전체 프로젝트 증분 빌드
+
+재현용 신규 작업본에서 위 자원 조건을 재확인하고 별도 PowerShell 세션을 사용합니다. 준비 도구는 새 `evidence\increment04`에 로컬 복제한 dev.3에서만 동작하며 폴더가 있으면 중단합니다. 준비 빌드까지 포함하므로 C에 충분한 공간과 미리 준비한 Rust 의존성이 필요합니다. UI나 보안 설정은 변경하지 않습니다. 데스크톱 도우미와 $csc는 앞 절에서 준비합니다.
+
+```powershell
+.\scripts\PrepareIncrement.ps1
+if (!$? -or (git -C evidence/increment04 rev-parse HEAD) -ne '83d017e0adda7ac3720ea0a3f1f502b7efca7318' -or (git -C evidence/increment04 status --porcelain) -ne ' M src/main.rs') { throw 'fixture' }
+& $csc /nologo /codepage:65001 /platform:x64 /r:System.Drawing.dll /r:System.Windows.Forms.dll /main:Increment /out:evidence\increment.exe scripts\Increment.cs scripts\Research.cs scripts\CompilePair.cs
+if ($LASTEXITCODE) { throw 'compile' }
+.\evidence\desk.exe evidence\increment.exe pilot
+if ($LASTEXITCODE) { throw 'pilot' }
+# 실사용 CPU, 가용 RAM, 커밋과 C 여유를 다시 확인한 뒤 실행합니다.
+.\evidence\desk.exe evidence\increment.exe run
+if ($LASTEXITCODE) { throw 'run' }
+$run = Get-ChildItem evidence -Directory -Filter "increment-*" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+node scripts/increment.js $run.FullName
+if ($LASTEXITCODE) { throw 'validation' }
+```
+
+각 회에 BOOST_REV를 바꿔 패키지를 다시 컴파일합니다. 실행 결과가 새 값과 일치하는지 검사하고 기존 차분·구간 계산을 검증합니다. 준비 한 번을 제외하고 다섯 순환 순서가 온전해야 분석합니다. 전체 프로젝트 빌드 트리의 Job Object 한도는 512 MiB입니다. 기존 합성 자식의 256 MiB 한도는 유지합니다. 원자료에는 시점별 지연 배열이 포함됩니다. 집계기의 괄호는 같은 회차 A보다 낮은 횟수입니다. 지연은 회차별 p95를 짝지으며 표 전체 지연값은 합친 표본 p95입니다.
