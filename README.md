@@ -4,6 +4,8 @@
 
 ## v0.2.0-preview.1 · Windows 11 x64 공개 시험판
 
+시험판 EXE에서 유휴·정밀 측정 전용 상주 RAM은 각각 3.83·10.40 MiB였습니다. 시험판 반복은 50회에서 종료했고, 100회와 60분 결과는 승인된 dev.5 기록을 사용했습니다. [배포 검증 기록](DEV_LOG.md)
+
 [휴대용 ZIP 다운로드](https://github.com/hacknyang-back/HackNyang-Boost/releases/download/v0.2.0-preview.1/HackNyangBoost-0.2.0-preview.1-x64-portable.zip) · [SHA-256 목록](https://github.com/hacknyang-back/HackNyang-Boost/releases/download/v0.2.0-preview.1/SHA256SUMS.txt) · [발행 페이지](https://github.com/hacknyang-back/HackNyang-Boost/releases/tag/v0.2.0-preview.1)
 
 빈 폴더에 ZIP을 풀고 `HackNyangBoost.exe`를 일반 권한으로 실행하세요. 기존 설치본과 별도로 사용할 수 있습니다. PowerShell에서 `Get-FileHash .\HackNyangBoost-0.2.0-preview.1-x64-portable.zip`의 Hash를 SHA256SUMS.txt의 같은 파일명과 대조하세요. EXE도 같은 방식으로 확인할 수 있습니다. 디지털 서명이 없는 시험판입니다.
