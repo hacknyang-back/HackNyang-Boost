@@ -1,6 +1,6 @@
 [package]
 name = "hacknyang-boost"
-version = "0.2.0-dev.4"
+version = "0.2.0-dev.5"
 edition = "2024"
 license = "Apache-2.0"
 publish = false

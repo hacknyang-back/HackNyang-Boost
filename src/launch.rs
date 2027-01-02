@@ -177,6 +177,38 @@ enum WaitEnd {
 
 const WAIT_LIMIT: u64 = 120;
 
+// A thread can be scheduled late. Only its final pre-launch check resolves
+// a conditional wait. No path or project data crosses this channel.
+enum Worker {
+    Checked(WaitEnd, Instant),
+    Done(String),
+}
+struct Active {
+    from: Option<Instant>,
+    events: mpsc::Receiver<Worker>,
+}
+fn check_at(valid: bool, seconds: u64) -> WaitEnd {
+    if seconds >= WAIT_LIMIT {
+        WaitEnd::Expired
+    } else if !valid {
+        WaitEnd::Blocked
+    } else {
+        WaitEnd::Handoff
+    }
+}
+impl WaitSummary {
+    fn record(&mut self, end: WaitEnd, ms: u128) {
+        self.resolved += 1;
+        self.waited_ms += ms;
+        match end {
+            WaitEnd::Handoff => {}
+            WaitEnd::Expired => self.expired += 1,
+            WaitEnd::Cancelled => self.cancelled += 1,
+            WaitEnd::Blocked => self.blocked += 1,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Launch {
     summary: WaitSummary,
@@ -188,7 +220,7 @@ pub struct Launch {
     last_second: u64,
     interruptions: usize,
     marks: usize,
-    rx: Option<mpsc::Receiver<String>>,
+    rx: Option<Active>,
     pub note: String,
     history: std::collections::VecDeque<String>,
 }
@@ -214,15 +246,7 @@ impl Launch {
         if let Some(request) = self.approved.take()
             && self.delay
         {
-            let stats = &mut self.summary;
-            stats.resolved += 1;
-            stats.waited_ms += request.elapsed().as_millis();
-            match end {
-                WaitEnd::Handoff => {}
-                WaitEnd::Expired => stats.expired += 1,
-                WaitEnd::Cancelled => stats.cancelled += 1,
-                WaitEnd::Blocked => stats.blocked += 1,
-            }
+            self.summary.record(end, request.elapsed().as_millis());
         }
     }
     fn stop_wait(&mut self, end: WaitEnd, reason: &str) {
@@ -317,11 +341,24 @@ impl Launch {
         self.poll(s, false);
     }
     pub fn poll(&mut self, s: &Session, hidden: bool) -> bool {
-        if let Some(rx) = &self.rx {
-            let row = match rx.try_recv() {
-                Ok(r) => r,
-                Err(TryRecvError::Empty) => return false,
-                Err(_) => "결과 미확인 · 다시 시작하기 전에 직접 확인하세요.".into(),
+        if let Some(active) = &mut self.rx {
+            let mut changed = false;
+            let row = loop {
+                match active.events.try_recv() {
+                    Ok(Worker::Checked(end, at)) => {
+                        if let Some(from) = active.from.take() {
+                            self.summary
+                                .record(end, at.saturating_duration_since(from).as_millis());
+                            changed = true;
+                        }
+                    }
+                    Ok(Worker::Done(row)) => break row,
+                    Err(TryRecvError::Empty) => return changed,
+                    Err(TryRecvError::Disconnected) => {
+                        // A lost worker cannot be counted as a successful handoff.
+                        break "결과 미확인 · 다시 시작하기 전에 직접 확인하세요.".into();
+                    }
+                }
             };
             self.rx = None;
             if self.history.len() == 3 {
@@ -398,23 +435,29 @@ impl Launch {
             self.stop_wait(WaitEnd::Expired, "재확인 중 120초 기한 만료");
             return true;
         }
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel(2);
         if std::thread::Builder::new()
             .name("새 빌드".into())
             .spawn(move || {
+                let mut cmd = plan.command();
                 let unchanged = plan.unchanged();
                 let t = Instant::now();
                 let wait = t.duration_since(request);
-                if !unchanged || wait.as_secs() >= WAIT_LIMIT {
-                    let reason = if unchanged {
+                let end = check_at(unchanged, wait.as_secs());
+                let _ = tx.send(Worker::Checked(end, t));
+                if !matches!(end, WaitEnd::Handoff) {
+                    let reason = if matches!(end, WaitEnd::Expired) {
                         "전달 후 기한 만료"
                     } else {
                         "전달 후 경로 변경"
                     };
-                    let _ = tx.send(format!("{reason} · 실행하지 않음 · {}ms", wait.as_millis()));
+                    let _ = tx.send(Worker::Done(format!(
+                        "{reason} · 실행하지 않음 · {}ms",
+                        wait.as_millis()
+                    )));
                     return;
                 }
-                let code = plan.command().status().ok();
+                let code = cmd.status().ok();
                 let sec = t.elapsed().as_millis();
                 let total = request.elapsed().as_millis();
                 let status = match code {
@@ -422,17 +465,20 @@ impl Launch {
                     Some(c) => format!("실패 {c}"),
                     None => "시작 실패".into(),
                 };
-                let _ = tx.send(format!(
+                let _ = tx.send(Worker::Done(format!(
                     "{} · {}개 · {status} · 대기 {} + 실행 {sec} = {total} ms",
                     if plan.delay { "조건부" } else { "즉시" },
                     plan.jobs,
                     total - sec
-                ));
+                )));
             })
             .is_ok()
         {
-            self.settle(WaitEnd::Handoff);
-            self.rx = Some(rx);
+            let approved = self.approved.take();
+            self.rx = Some(Active {
+                from: approved.filter(|_| self.delay),
+                events: rx,
+            });
             self.note = "새 빌드 한 건 실행 중 · 기존 작업은 유지합니다.".into();
         } else {
             self.stop_wait(WaitEnd::Blocked, "작업자 준비 실패");
@@ -481,6 +527,68 @@ mod tests {
         q.cancel();
         assert_eq!(q.summary.resolved, 5);
         assert_eq!(q.summary.cancelled, 2);
+    }
+    #[test]
+    fn late_worker_records_actual_outcome_once() {
+        let mut q = Launch::default();
+        let s = Session::default();
+        for (valid, seconds, delay) in [
+            (true, 119, true),
+            (true, 120, true),
+            (false, 120, true),
+            (false, 119, true),
+            (true, 1, false),
+        ] {
+            let (tx, events) = mpsc::sync_channel(2);
+            let from = Instant::now();
+            q.rx = Some(Active {
+                events,
+                from: delay.then_some(from),
+            });
+            let before = q.summary.resolved;
+            assert!(!q.poll(&s, false));
+            assert_eq!(before, q.summary.resolved);
+            tx.send(Worker::Checked(
+                check_at(valid, seconds),
+                from + std::time::Duration::from_secs(seconds),
+            ))
+            .unwrap();
+            tx.send(Worker::Done("result".into())).unwrap();
+            assert!(q.poll(&s, false));
+            assert!(!q.poll(&s, false));
+            assert_eq!(q.summary.resolved, before + u64::from(delay));
+        }
+        assert_eq!(
+            (
+                q.summary.expired,
+                q.summary.blocked,
+                q.summary.cancelled,
+                q.summary.waited_ms
+            ),
+            (2, 1, 0, 478000)
+        );
+        assert!(q.text().contains("작업자 전달 1건 · 만료 2건(50.0%)"));
+        assert_eq!(q.history.len(), 3);
+    }
+    #[test]
+    fn worker_handoff_is_not_build_success() {
+        let (tx, events) = mpsc::sync_channel(2);
+        let at = Instant::now();
+        let mut q = Launch {
+            rx: Some(Active {
+                events,
+                from: Some(at),
+            }),
+            ..Default::default()
+        };
+        let s = Session::default();
+        tx.send(Worker::Checked(WaitEnd::Handoff, at)).unwrap();
+        assert!(q.poll(&s, false) && q.busy());
+        assert_eq!(q.summary.resolved, 1);
+        tx.send(Worker::Done("시작 실패".into())).unwrap();
+        assert!(q.poll(&s, false) && q.preparing());
+        assert!(q.text().contains("시작 실패"));
+        assert_eq!(q.summary.resolved, 1);
     }
     #[test]
     fn e04_boundaries() {

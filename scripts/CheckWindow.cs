@@ -12,7 +12,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using Microsoft.Win32.SafeHandles;
 
-class CheckWindow {
+partial class CheckWindow {
  [StructLayout(LayoutKind.Sequential)] struct FocusInfo {public int size,flags; public IntPtr active,focus,capture,menu,move,caret; public Rectangle area;}
  [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid,ref FocusInfo info);
  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
@@ -125,7 +125,7 @@ class CheckWindow {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h,int m,IntPtr wp,string value);
  [DllImport("user32.dll")] static extern IntPtr GetLastActivePopup(IntPtr owner);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder buf,int size);
- static void ApproveBuild(bool yes){
+ static void ApproveBuild(bool yes,bool settle=true){
    WaitFor(123,3000);
    uint pid;
    if(GetWindowThreadProcessId(w,out pid)==0||pid!=p.Id||!PostMessage(w,0x111,(IntPtr)123,GetDlgItem(w,123)))throw new Exception("trial");
@@ -137,7 +137,7 @@ class CheckWindow {
        GetWindowText(dialog,label,128)>0&&label.ToString()=="신뢰한 프로젝트 한 건"){
       var button=GetDlgItem(dialog,yes?6:7);
       if(button!=IntPtr.Zero&&IsWindowVisible(button)&&PostMessage(button,245,IntPtr.Zero,IntPtr.Zero)){
-        Thread.Sleep(250);return;
+        if(settle)Thread.Sleep(250);return;
       }
     }
     Thread.Sleep(30);
@@ -186,19 +186,27 @@ class CheckWindow {
    ApproveBuild(true);WaitFor(130,3000);
    if(File.Exists(path)||!Text().Contains("실행하지"))throw new Exception("changed");
    Click(121);Click(120);ApproveBuild(true);WaitFor(122,3000);Click(122);
-   if(File.Exists(path)||!Text().Contains("해제"))throw new Exception("cancel");
+   if(File.Exists(path)||!Text().Contains("실행하지 않았습니다")||!Text().Contains("조건부 대기 1건 · 작업자 전달 0건 · 만료 0건(0.0%) · 취소 1건 · 차단 0건"))throw new Exception("cancel");
    Click(121);Click(120);ApproveBuild(true);WaitFor(130,45000);
    if(!Text().Contains("성공")||!File.Exists(path))throw new Exception("build "+Text().Split('\n')[1]);
    using(var child=Process.Start(new ProcessStartInfo(path){CreateNoWindow=true,UseShellExecute=false})){
       if(!child.WaitForExit(8000)||child.ExitCode!=43)throw new Exception("verification");
    }
    Note(Text().Split('\n').First(x=>x.Contains("성공")));
+   if(!admission){
+     File.WriteAllText(Path.Combine(dir,"main.rs"),"compile_error!(\"controlled failure\");");
+     Click(120);ApproveBuild(true);WaitFor(130,45000);
+     if(!Text().Contains("즉시 · 1개 · 실패")||!Text().Contains("조건부 대기 1건"))throw new Exception("mixed failure");
+     Note("intentional build failure tracked separately");
+   }
    if(admission){
      File.WriteAllText(Path.Combine(dir,"main.rs"),"fn main(){ std::process::exit(44); }");
      Click(119);Click(121);Click(120);ApproveBuild(true);WaitFor(130,155000);
      var line=Text().Split('\n').FirstOrDefault(x=>x.Contains("조건부 · 2개 · 성공"));
-     if(line==null && !Text().Contains("대기만 취소"))throw new Exception("admission "+Text().Split('\n')[1]);
-     Note(line??"unstable or timeout");
+     var summary=Text().Split('\n').First(x=>x.StartsWith("조건부 대기 2건"));
+     if(line==null && !(summary.Contains("만료 1건(50.0%)")||summary.Contains("취소 2건")))throw new Exception("admission "+Text().Split('\n')[1]);
+     if(line!=null&&!summary.Contains("작업자 전달 1건"))throw new Exception("handoff");
+     Note(summary);Note(line??Text().Split('\n')[1]);
      using(var child=Process.Start(new ProcessStartInfo(path){CreateNoWindow=true,UseShellExecute=false})){
        if(!child.WaitForExit(8000)||child.ExitCode!=(line==null?43:44))throw new Exception("result");
      }
