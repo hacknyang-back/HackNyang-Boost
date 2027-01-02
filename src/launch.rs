@@ -156,8 +156,30 @@ impl Plan {
         c
     }
 }
+// Only resolved, explicitly approved conditional waits count. A handoff is
+// not a successful build. No paths, project identities or samples are kept.
+#[derive(Default)]
+struct WaitSummary {
+    resolved: u64,
+    expired: u64,
+    cancelled: u64,
+    blocked: u64,
+    waited_ms: u128,
+}
+
+#[derive(Clone, Copy)]
+enum WaitEnd {
+    Handoff,
+    Expired,
+    Cancelled,
+    Blocked,
+}
+
+const WAIT_LIMIT: u64 = 120;
+
 #[derive(Default)]
 pub struct Launch {
+    summary: WaitSummary,
     pub jobs_index: usize,
     pub delay: bool,
     plan: Option<Plan>,
@@ -188,11 +210,35 @@ impl Launch {
     pub fn preparing(&self) -> bool {
         !self.planned() && !self.busy()
     }
+    fn settle(&mut self, end: WaitEnd) {
+        if let Some(request) = self.approved.take()
+            && self.delay
+        {
+            let stats = &mut self.summary;
+            stats.resolved += 1;
+            stats.waited_ms += request.elapsed().as_millis();
+            match end {
+                WaitEnd::Handoff => {}
+                WaitEnd::Expired => stats.expired += 1,
+                WaitEnd::Cancelled => stats.cancelled += 1,
+                WaitEnd::Blocked => stats.blocked += 1,
+            }
+        }
+    }
+    fn stop_wait(&mut self, end: WaitEnd, reason: &str) {
+        let seconds = self.approved.map_or(0, |t| t.elapsed().as_secs());
+        self.settle(end);
+        self.plan = None;
+        self.note = format!("{reason} · {seconds}초 대기 후 취소 · 실행하지 않았습니다.");
+    }
     pub fn cancel(&mut self) {
+        if self.approved.is_some() {
+            self.stop_wait(WaitEnd::Cancelled, "사용자 취소 또는 화면 이탈");
+            return;
+        }
         if self.plan.take().is_some() {
             self.note = "검토·대기 해제 · 실행하지 않았습니다.".into();
         }
-        self.approved = None;
     }
     pub fn review(&mut self, path: &str) {
         if !self.preparing() {
@@ -220,6 +266,21 @@ impl Launch {
             ["선택 필요", "1개", "2개"][self.jobs_index],
             self.note
         );
+        let a = &self.summary;
+        if a.resolved > 0 {
+            use std::fmt::Write;
+            let _ = writeln!(
+                s,
+                "조건부 대기 {}건 · 작업자 전달 {}건 · 만료 {}건({:.1}%) · 취소 {}건 · 차단 {}건 · 평균 {}ms",
+                a.resolved,
+                a.resolved - a.expired - a.cancelled - a.blocked,
+                a.expired,
+                100. * a.expired as f64 / a.resolved as f64,
+                a.cancelled,
+                a.blocked,
+                a.waited_ms / u128::from(a.resolved)
+            );
+        }
         for row in self.history.iter().rev() {
             s.push_str(row);
             s.push('\n');
@@ -273,19 +334,28 @@ impl Launch {
         let Some(request) = self.approved else {
             return false;
         };
-        if hidden
-            || request.elapsed().as_secs() >= 120
-            || self.delay
-                && (s.watch.as_ref().is_none_or(|w| w.end <= Instant::now())
-                    || s.interruptions != self.interruptions
-                    || s.marks != self.marks
-                    || s.last.is_some_and(|t| t.elapsed().as_secs_f64() > 5.))
-        {
-            self.cancel();
-            self.note = "중단·숨김·끊김 또는 기한 만료 · 대기만 취소했습니다.".into();
+        if request.elapsed().as_secs() >= WAIT_LIMIT {
+            self.stop_wait(WaitEnd::Expired, "120초 기한 만료");
+            return true;
+        }
+        if hidden {
+            self.stop_wait(WaitEnd::Cancelled, "화면 이탈 또는 다른 측정 시작");
             return true;
         }
         if self.delay {
+            let reason = if s.watch.as_ref().is_none_or(|w| w.end <= Instant::now()) {
+                Some("관찰 종료")
+            } else if s.interruptions != self.interruptions || s.marks != self.marks {
+                Some("관찰 공백 또는 끊김 표시")
+            } else if s.last.is_some_and(|t| t.elapsed().as_secs_f64() > 5.) {
+                Some("새 표본 지연")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                self.stop_wait(WaitEnd::Cancelled, reason);
+                return true;
+            }
             let n = s
                 .recent
                 .iter()
@@ -316,27 +386,41 @@ impl Launch {
             self.cancel();
             return true;
         };
-        self.approved = None;
-        if !plan.unchanged() || !safe() {
-            self.note = "계획이 달라졌거나 자원 여유가 부족합니다. 실행하지 않았어요.".into();
+        if !plan.unchanged() {
+            self.stop_wait(WaitEnd::Blocked, "프로젝트 또는 도구 변경");
+            return true;
+        }
+        if !safe() {
+            self.stop_wait(WaitEnd::Blocked, "메모리·디스크 여유 확인 실패");
+            return true;
+        }
+        if request.elapsed().as_secs() >= WAIT_LIMIT {
+            self.stop_wait(WaitEnd::Expired, "재확인 중 120초 기한 만료");
             return true;
         }
         let (tx, rx) = mpsc::sync_channel(1);
         if std::thread::Builder::new()
             .name("새 빌드".into())
             .spawn(move || {
+                let unchanged = plan.unchanged();
                 let t = Instant::now();
-                let code = if plan.unchanged() {
-                    plan.command().status().ok()
-                } else {
-                    None
-                };
+                let wait = t.duration_since(request);
+                if !unchanged || wait.as_secs() >= WAIT_LIMIT {
+                    let reason = if unchanged {
+                        "전달 후 기한 만료"
+                    } else {
+                        "전달 후 경로 변경"
+                    };
+                    let _ = tx.send(format!("{reason} · 실행하지 않음 · {}ms", wait.as_millis()));
+                    return;
+                }
+                let code = plan.command().status().ok();
                 let sec = t.elapsed().as_millis();
                 let total = request.elapsed().as_millis();
                 let status = match code {
                     Some(c) if c.success() => "성공".into(),
                     Some(c) => format!("실패 {c}"),
-                    None => "시작 실패·경로 변경".into(),
+                    None => "시작 실패".into(),
                 };
                 let _ = tx.send(format!(
                     "{} · {}개 · {status} · 대기 {} + 실행 {sec} = {total} ms",
@@ -347,10 +431,11 @@ impl Launch {
             })
             .is_ok()
         {
+            self.settle(WaitEnd::Handoff);
             self.rx = Some(rx);
             self.note = "새 빌드 한 건 실행 중 · 기존 작업은 유지합니다.".into();
         } else {
-            self.note = "작업자를 준비하지 못했습니다.".into();
+            self.stop_wait(WaitEnd::Blocked, "작업자 준비 실패");
         }
         true
     }
@@ -367,6 +452,35 @@ mod tests {
         };
         assert!(q.poll(&Session::default(), false));
         assert!(q.preparing() && q.note.contains("취소"));
+    }
+    #[test]
+    fn resolved_waits_exclude_immediate_and_pending_requests() {
+        let mut q = Launch {
+            approved: Some(Instant::now()),
+            ..Default::default()
+        };
+        q.settle(WaitEnd::Handoff);
+        assert_eq!(q.summary.resolved, 0);
+        q.delay = true;
+        for end in [WaitEnd::Blocked, WaitEnd::Handoff, WaitEnd::Cancelled] {
+            q.approved = Some(Instant::now() - std::time::Duration::from_secs(1));
+            q.settle(end);
+            q.cancel();
+        }
+        q.approved = Some(Instant::now() - std::time::Duration::from_secs(120));
+        assert!(q.poll(&Session::default(), false));
+        assert!(!q.poll(&Session::default(), false));
+        q.approved = Some(Instant::now());
+        assert_eq!(q.summary.resolved, 4);
+        assert_eq!(q.summary.cancelled, 1);
+        assert_eq!(q.summary.blocked, 1);
+        assert_eq!(q.summary.expired, 1);
+        assert!(q.summary.waited_ms >= 123_000);
+        assert!(q.text().contains("25.0%"));
+        assert!(q.poll(&Session::default(), true));
+        q.cancel();
+        assert_eq!(q.summary.resolved, 5);
+        assert_eq!(q.summary.cancelled, 2);
     }
     #[test]
     fn e04_boundaries() {
